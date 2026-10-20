@@ -146,7 +146,9 @@ impl<C: ScalableCollider> Plugin for ColliderBackendPlugin<C> {
                     .copied()
                     .unwrap_or_default();
 
-                let mass_properties = if entity_mut.get::<Sensor>().is_some() {
+                let mass_properties = if entity_mut.get::<Sensor>().is_some()
+                    || entity_mut.get::<ColliderMassPropertiesDisabled>().is_some()
+                {
                     MassProperties::ZERO
                 } else {
                     collider.mass_properties(density.0)
@@ -210,17 +212,38 @@ impl<C: ScalableCollider> Plugin for ColliderBackendPlugin<C> {
         // When the `Sensor` component is removed from a collider, update its mass properties.
         app.add_observer(
             |trigger: On<Remove, Sensor>,
-             mut collider_query: Query<(
-                Ref<C>,
-                &ColliderDensity,
-                &mut ColliderMassProperties,
-            )>| {
+             mut collider_query: Query<
+                (Ref<C>, &ColliderDensity, &mut ColliderMassProperties),
+                Without<ColliderMassPropertiesDisabled>,
+            >| {
                 if let Ok((collider, density, mut collider_mass_properties)) =
                     collider_query.get_mut(trigger.entity)
                 {
                     // Update collider mass props.
                     *collider_mass_properties =
                         ColliderMassProperties::from(collider.mass_properties(density.0));
+                }
+            },
+        );
+
+        // Clear the old automatic contribution immediately. The existing changed-property
+        // system invalidates the owning body at the usual mass-publication boundary.
+        app.add_observer(
+            |trigger: On<Add, ColliderMassPropertiesDisabled>,
+             mut query: Query<&mut ColliderMassProperties, With<C>>| {
+                if let Ok(mut properties) = query.get_mut(trigger.entity) {
+                    properties.set_if_neq(ColliderMassProperties::ZERO);
+                }
+            },
+        );
+
+        // Reuse the updater's existing density invalidation without changing its value.
+        // Unlike removal messages, this survives app updates while physics is not running.
+        app.add_observer(
+            |trigger: On<Remove, ColliderMassPropertiesDisabled>,
+             mut query: Query<&mut ColliderDensity, With<C>>| {
+                if let Ok(mut density) = query.get_mut(trigger.entity) {
+                    density.set_changed();
                 }
             },
         );
@@ -498,7 +521,11 @@ pub fn update_collider_scale<C: ScalableCollider>(
 pub(crate) fn update_collider_mass_properties<C: AnyCollider>(
     mut query: Query<
         (Ref<C>, &ColliderDensity, &mut ColliderMassProperties),
-        (Or<(Changed<C>, Changed<ColliderDensity>)>, Without<Sensor>),
+        (
+            Or<(Changed<C>, Changed<ColliderDensity>)>,
+            Without<Sensor>,
+            Without<ColliderMassPropertiesDisabled>,
+        ),
     >,
 ) {
     for (collider, density, mut collider_mass_properties) in &mut query {
@@ -507,6 +534,9 @@ pub(crate) fn update_collider_mass_properties<C: AnyCollider>(
             ColliderMassProperties::from(collider.mass_properties(density.0));
     }
 }
+
+#[cfg(all(test, feature = "default-collider"))]
+mod mass_opt_out_tests;
 
 #[cfg(test)]
 mod tests {

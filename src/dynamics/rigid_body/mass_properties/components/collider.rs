@@ -42,6 +42,45 @@ impl ColliderDensity {
     pub const ZERO: Self = Self(0.0);
 }
 
+/// Disables automatic shape-derived mass properties for this collider only.
+///
+/// While present, [`ColliderMassProperties`] is zero and the backend does not calculate
+/// shape mass, including after shape, scale or density changes. Collision response, spatial
+/// queries and materials are unaffected. This marker is not inherited by child colliders.
+/// Removing it resumes automatic calculation at the next mass-property update, unless the
+/// collider remains a [`Sensor`]. Explicit calculation APIs such as
+/// [`ColliderMassProperties::from_shape`] are unaffected.
+///
+/// Zero automatic collider contribution does **not** mean zero body mass. Supply explicit
+/// [`Mass`], [`CenterOfMass`] and [`AngularInertia`] as usual. The body controls [`NoAutoMass`],
+/// [`NoAutoCenterOfMass`] and [`NoAutoAngularInertia`] remain independently usable.
+///
+/// ```
+#[cfg_attr(feature = "2d", doc = "use avian2d::prelude::*;")]
+#[cfg_attr(feature = "3d", doc = "use avian3d::prelude::*;")]
+/// use bevy::prelude::*;
+///
+/// fn setup(mut commands: Commands) {
+///     commands.spawn((
+///         RigidBody::Dynamic,
+#[cfg_attr(feature = "2d", doc = "        Collider::circle(0.5),")]
+#[cfg_attr(feature = "3d", doc = "        Collider::sphere(0.5),")]
+///         ColliderMassPropertiesDisabled,
+///         Mass(5.0),
+///         CenterOfMass::default(),
+///         AngularInertia::from_shape(&Collider::capsule(0.5, 1.0), 5.0),
+///         NoAutoMass,
+///         NoAutoCenterOfMass,
+///         NoAutoAngularInertia,
+///     ));
+/// }
+/// ```
+#[derive(Reflect, Clone, Copy, Component, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serialize", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serialize", reflect(Serialize, Deserialize))]
+#[reflect(Debug, Component, Default, PartialEq)]
+pub struct ColliderMassPropertiesDisabled;
+
 /// A read-only component for the mass properties of a [`Collider`].
 /// Computed automatically from the collider's shape and [`ColliderDensity`].
 ///

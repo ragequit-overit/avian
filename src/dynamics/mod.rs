@@ -97,8 +97,9 @@ pub mod prelude {
                 },
                 components::{
                     AngularInertia, CenterOfMass, ColliderDensity, ColliderMassProperties,
-                    ComputedAngularInertia, ComputedCenterOfMass, ComputedMass, Mass,
-                    MassPropertiesBundle, NoAutoAngularInertia, NoAutoCenterOfMass, NoAutoMass,
+                    ColliderMassPropertiesDisabled, ComputedAngularInertia, ComputedCenterOfMass,
+                    ComputedMass, Mass, MassPropertiesBundle, NoAutoAngularInertia,
+                    NoAutoCenterOfMass, NoAutoMass,
                 },
             },
             sleeping::{
