@@ -1,0 +1,13 @@
+{
+  "upstream": "upstream",
+  "checks": [
+    {
+      "name": "format",
+      "command": ["cargo", "fmt", "--all", "--check"]
+    },
+    {
+      "name": "check",
+      "command": ["cargo", "check", "--locked"]
+    }
+  ]
+}
