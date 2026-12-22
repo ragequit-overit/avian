@@ -18,7 +18,7 @@ fn app() -> App {
         #[cfg(feature = "collider-from-mesh")]
         bevy::mesh::MeshPlugin,
         #[cfg(feature = "bevy_scene")]
-        bevy::scene::ScenePlugin,
+        bevy::world_serialization::WorldSerializationPlugin,
     ))
     .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_secs_f64(
         1. / 64.,
@@ -50,7 +50,7 @@ fn publish(app: &mut App) {
 }
 
 fn mass(app: &App, entity: Entity) -> f32 {
-    app.world().get::<ComputedMass>(entity).unwrap().value() as f32
+    app.world().get::<ComputedMass>(entity).unwrap().value()
 }
 
 fn contribution(app: &App, entity: Entity) -> ColliderMassProperties {
@@ -93,22 +93,24 @@ impl AnyCollider for CountingCollider {
     type Context = ();
     fn aabb_with_context(
         &self,
-        position: Vector,
-        rotation: impl Into<Rotation>,
-        context: AabbContext<()>,
+        position: RVector,
+        rotation: impl Into<Rot>,
+        margin: f32,
+        context: ColliderContext<()>,
     ) -> ColliderAabb {
-        self.shape.aabb_with_context(position, rotation, context)
+        self.shape
+            .aabb_with_context(position, rotation, margin, context)
     }
     fn contact_manifolds_with_context(
         &self,
         other: &Self,
-        position1: Vector,
-        rotation1: impl Into<Rotation>,
-        position2: Vector,
-        rotation2: impl Into<Rotation>,
-        prediction: Scalar,
+        position1: RVector,
+        rotation1: impl Into<Rot>,
+        position2: RVector,
+        rotation2: impl Into<Rot>,
+        prediction: f32,
         manifolds: &mut Vec<ContactManifold>,
-        context: ContactManifoldContext<()>,
+        context: ColliderPairContext<()>,
     ) {
         self.shape.contact_manifolds_with_context(
             &other.shape,
@@ -447,7 +449,7 @@ fn observe_contacts(mut evidence: ResMut<ContactEvidence>, collisions: Collision
 fn ray(mut evidence: ResMut<RayEvidence>, spatial: SpatialQuery) {
     evidence.0 = spatial
         .cast_ray(
-            Vector::Y * 4.,
+            RVector::Y * 4.,
             Dir::NEG_Y,
             10.,
             true,
@@ -513,7 +515,7 @@ fn mass_opt_out_scaled_solid_retains_contacts_queries_and_explicit_body_properti
             .get::<ComputedAngularInertia>(moving)
             .unwrap()
             .value()
-            - app.world().get::<AngularInertia>(moving).unwrap().0 as Scalar)
+            - app.world().get::<AngularInertia>(moving).unwrap().0)
             .abs()
             < 1e-5
     );
@@ -525,11 +527,9 @@ fn mass_opt_out_scaled_solid_retains_contacts_queries_and_explicit_body_properti
             .unwrap()
             .value();
         let expected = app.world().get::<AngularInertia>(moving).unwrap();
-        let expected = ComputedAngularInertia::new_with_local_frame(
-            expected.principal.adjust_precision(),
-            expected.local_frame.adjust_precision(),
-        )
-        .value();
+        let expected =
+            ComputedAngularInertia::new_with_local_frame(expected.principal, expected.local_frame)
+                .value();
         approx::assert_relative_eq!(actual, expected, epsilon = 1e-5);
     }
     assert!(

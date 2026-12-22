@@ -31,7 +31,7 @@ fn test_init_transforms_basics() {
             {
                 (
                     Position::from_xyz(1., 2., 3.),
-                    Rotation(Quaternion::from_axis_angle(Vector::Y, 0.5)),
+                    Rotation(Quat::from_axis_angle(Vec3::Y, 0.5)),
                 )
             }
         };
@@ -49,7 +49,7 @@ fn test_init_transforms_basics() {
             {
                 (
                     Position::from_xyz(-1., 3., -3.),
-                    Rotation(Quaternion::from_axis_angle(Vector::X, 0.1)),
+                    Rotation(Quat::from_axis_angle(Vec3::X, 0.1)),
                 )
             }
         };
@@ -79,7 +79,7 @@ fn test_init_transforms_basics() {
             }
             #[cfg(feature = "3d")]
             {
-                Rotation(Quaternion::from_axis_angle(Vector::Z, 0.4))
+                Rotation(Quat::from_axis_angle(Vec3::Z, 0.4))
             }
         };
         let e_3_with_rot = app.world_mut().spawn((RigidBody::Dynamic, rot_3)).id();
@@ -127,7 +127,7 @@ fn test_init_transforms_basics() {
                 }
             };
             assert_eq!(transform.translation, expected);
-            let expected = Quaternion::from(rot_0).f32();
+            let expected = Quat::from(rot_0);
             assert_eq!(transform.rotation, expected);
 
             assert!(app.world().get::<Transform>(e_1_with_pos_and_rot).is_some());
@@ -143,7 +143,7 @@ fn test_init_transforms_basics() {
                 }
             };
             assert_eq!(transform.translation, expected);
-            let expected = Quaternion::from(rot_1).f32();
+            let expected = Quat::from(rot_1);
             assert_eq!(transform.rotation, expected);
 
             assert!(app.world().get::<Transform>(e_2_with_pos).is_some());
@@ -166,7 +166,7 @@ fn test_init_transforms_basics() {
             let transform = app.world().get::<Transform>(e_3_with_rot).unwrap();
             let expected: Vec3 = Vec3::default();
             assert_eq!(transform.translation, expected);
-            let expected = Quaternion::from(rot_3).f32();
+            let expected = Quat::from(rot_3);
             assert_eq!(transform.rotation, expected);
 
             assert!(app.world().get::<Transform>(e_4_with_trans).is_some());
@@ -218,11 +218,11 @@ fn test_init_transforms_basics() {
             let expected: Position = Position::new({
                 #[cfg(feature = "2d")]
                 {
-                    trans_4.translation.truncate().adjust_precision()
+                    trans_4.translation.truncate().real()
                 }
                 #[cfg(feature = "3d")]
                 {
-                    trans_4.translation.adjust_precision()
+                    trans_4.translation.real()
                 }
             });
             assert_eq!(pos, &expected);
@@ -231,18 +231,18 @@ fn test_init_transforms_basics() {
             #[cfg(feature = "2d")]
             assert_eq!(*rot, Rotation::from(trans_4.rotation));
             #[cfg(feature = "3d")]
-            assert_relative_eq!(rot.f32(), trans_4.rotation);
+            assert_relative_eq!(rot.0, trans_4.rotation);
 
             assert!(app.world().get::<Position>(e_5_with_trans).is_some());
             let pos = app.world().get::<Position>(e_5_with_trans).unwrap();
             let expected: Position = Position::new({
                 #[cfg(feature = "2d")]
                 {
-                    trans_5.translation.truncate().adjust_precision()
+                    trans_5.translation.truncate().real()
                 }
                 #[cfg(feature = "3d")]
                 {
-                    trans_5.translation.adjust_precision()
+                    trans_5.translation.real()
                 }
             });
             assert_eq!(pos, &expected);
@@ -251,7 +251,7 @@ fn test_init_transforms_basics() {
             #[cfg(feature = "2d")]
             assert_eq!(rot, &Rotation::from(trans_5.rotation));
             #[cfg(feature = "3d")]
-            assert_relative_eq!(rot.f32(), trans_5.rotation);
+            assert_relative_eq!(rot.0, trans_5.rotation);
 
             assert!(app.world().get::<Position>(e_6_without_trans).is_some());
             let pos = app.world().get::<Position>(e_6_without_trans).unwrap();
@@ -264,4 +264,106 @@ fn test_init_transforms_basics() {
             assert!(app.world().get::<Rotation>(e_7_without_rb).is_none());
         }
     }
+}
+
+fn sync_app() -> App {
+    let mut app = App::new();
+    app.add_plugins((
+        MinimalPlugins,
+        TransformPlugin,
+        PhysicsSchedulePlugin::default(),
+        PhysicsTransformPlugin::default(),
+    ));
+    // Run the physics schedule (including LastPhysicsTick) on each manual fixed step.
+    app.world_mut()
+        .resource_mut::<Time>()
+        .advance_by(core::time::Duration::from_millis(16));
+    app
+}
+
+#[cfg(feature = "3d")]
+#[test]
+fn bevy_authority_only_skips_local_writeback() {
+    let mut app = sync_app();
+    let world = app.world_mut();
+    let parent = world
+        .spawn(Transform::from_xyz(10., 0., 0.).with_scale(Vec3::splat(2.)))
+        .id();
+    let local = Transform::from_xyz(1., 2., 3.).with_scale(Vec3::splat(3.));
+    let marked = world
+        .spawn((
+            RigidBody::Kinematic,
+            ChildOf(parent),
+            local,
+            BevyTransformAuthority,
+        ))
+        .id();
+    let ordinary = world
+        .spawn((RigidBody::Kinematic, ChildOf(parent), local))
+        .id();
+    world.run_schedule(FixedPostUpdate);
+
+    let pose = (
+        Position::from_xyz(18., 6., 4.),
+        Rotation(Quat::from_rotation_y(0.5)),
+    );
+    for entity in [marked, ordinary] {
+        world.entity_mut(entity).insert(pose);
+    }
+    world.run_schedule(FixedPostUpdate);
+    assert_eq!(*world.get::<Transform>(marked).unwrap(), local);
+    assert_eq!(*world.get::<Position>(marked).unwrap(), pose.0);
+    assert_eq!(*world.get::<Rotation>(marked).unwrap(), pose.1);
+    let written = world.get::<Transform>(ordinary).unwrap();
+    assert_eq!(written.translation, Vec3::new(4., 3., 2.));
+    assert_relative_eq!(written.rotation, pose.1.0, epsilon = 1e-6);
+    assert_eq!(written.scale, local.scale);
+
+    let authored = Transform::from_xyz(-1., 0., 2.)
+        .with_rotation(Quat::from_rotation_x(0.75))
+        .with_scale(local.scale);
+    world.entity_mut(marked).insert(authored);
+    world.run_schedule(FixedPostUpdate);
+    assert_eq!(
+        *world.get::<Position>(marked).unwrap(),
+        Position::from_xyz(8., 0., 4.)
+    );
+    assert_relative_eq!(
+        world.get::<Rotation>(marked).unwrap().0,
+        authored.rotation,
+        epsilon = 1e-6
+    );
+
+    world
+        .entity_mut(marked)
+        .remove::<BevyTransformAuthority>()
+        .insert((Position::from_xyz(14., 0., 0.), Rotation::IDENTITY));
+    world.run_schedule(FixedPostUpdate);
+    assert_eq!(
+        *world.get::<Transform>(marked).unwrap(),
+        Transform::from_xyz(2., 0., 0.).with_scale(local.scale)
+    );
+}
+
+#[cfg(feature = "2d")]
+#[test]
+fn bevy_authority_keeps_2d_writeback() {
+    let mut app = sync_app();
+    let world = app.world_mut();
+    let entity = world
+        .spawn((
+            RigidBody::Kinematic,
+            Transform::from_xyz(0., 0., 7.),
+            BevyTransformAuthority,
+        ))
+        .id();
+    world.run_schedule(FixedPostUpdate);
+    let rotation = Rotation::radians(0.5);
+    world
+        .entity_mut(entity)
+        .insert((Position::from_xy(2., 3.), rotation));
+    world.run_schedule(FixedPostUpdate);
+    let transform = world.get::<Transform>(entity).unwrap();
+    assert_eq!(transform.translation, Vec3::new(2., 3., 7.));
+    assert_eq!(transform.rotation, Quat::from(rotation));
 }

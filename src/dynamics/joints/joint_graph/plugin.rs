@@ -1,19 +1,15 @@
 use core::marker::PhantomData;
 
+use super::{JointGraph, JointGraphEdge, JointId};
+#[cfg(feature = "xpbd_joints")]
+use crate::dynamics::solver::xpbd::XpbdVelocityProjection;
 use crate::{
     collision::contact_types::ContactId,
     data_structures::pair_key::PairKey,
-    dynamics::{
-        joints::EntityConstraint,
-        solver::{
-            constraint_graph::ConstraintGraph,
-            islands::{BodyIslandNode, IslandId, PhysicsIslands},
-            joint_graph::{JointGraph, JointGraphEdge},
-        },
-    },
+    dynamics::joints::EntityConstraint,
     prelude::{
-        ContactGraph, JointCollisionDisabled, JointDisabled, PhysicsSchedule, PhysicsStepSystems,
-        RigidBodyColliders, WakeIslands,
+        ContactGraph, ContactStatusChange, ContactStatusChangeQueue, JointCollisionDisabled,
+        JointDisabled, PhysicsSchedule, PhysicsStepSystems, RigidBodyColliders,
     },
 };
 use bevy::{
@@ -35,6 +31,81 @@ impl<T: Component + EntityConstraint<2>> Default for JointGraphPlugin<T> {
     }
 }
 
+#[derive(Resource, Default)]
+struct JointGraphPluginInitialized;
+
+impl<T: Component + EntityConstraint<2>> Plugin for JointGraphPlugin<T> {
+    fn build(&self, app: &mut App) {
+        let already_initialized = app
+            .world()
+            .is_resource_added::<JointGraphPluginInitialized>();
+
+        app.init_resource::<JointGraph>();
+        app.add_message::<JointGraphChange>();
+        app.init_resource::<JointGraphPluginInitialized>();
+
+        // Automatically add the `JointComponentId` component when the joint is added.
+        app.register_required_components::<T, JointComponentId>();
+
+        // Register hooks for adding and removing joints.
+        app.world_mut()
+            .register_component_hooks::<T>()
+            .on_add(on_add_joint)
+            .on_remove(on_remove_joint);
+
+        // Add the joint to the joint graph when it is added and the joint is not disabled.
+        app.add_observer(
+            add_joint_to_graph::<T, Add<T>, (With<JointComponentId>, Without<JointDisabled>)>,
+        );
+
+        // Remove the joint from the joint graph when it is removed.
+        app.add_observer(remove_joint_from_graph::<Remove<T>>);
+
+        if !already_initialized {
+            // Remove the joint from the joint graph when it is disabled.
+            app.add_observer(remove_joint_from_graph::<Add<(Disabled, JointDisabled)>>);
+
+            // Remove contacts between bodies when the `JointCollisionDisabled` component is added.
+            app.add_observer(on_disable_joint_collision);
+        }
+
+        // Add the joint back to the joint graph when `Disabled` is removed.
+        app.add_observer(
+            add_joint_to_graph::<
+                T,
+                Remove<Disabled>,
+                (
+                    With<JointComponentId>,
+                    Or<(With<Disabled>, Without<Disabled>)>,
+                    Without<JointDisabled>,
+                ),
+            >,
+        );
+
+        // Add the joint back to the joint graph when `JointDisabled` is removed.
+        app.add_observer(add_joint_to_graph::<T, Remove<JointDisabled>, With<JointComponentId>>);
+
+        app.add_systems(
+            PhysicsSchedule,
+            on_change_joint_entities::<T>
+                .in_set(PhysicsStepSystems::First)
+                .ambiguous_with(PhysicsStepSystems::First),
+        );
+    }
+}
+
+/// A [`Message`] recording a change to the [`JointGraph`].
+///
+/// This is used to communicate changes to the joint graph to the physics solver,
+/// which may need to link and unlink joints from simulation islands or other structures.
+#[derive(Message, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JointGraphChange {
+    /// A joint was added to the [`JointGraph`].
+    Added(JointId),
+    /// A joint was removed from the [`JointGraph`].
+    Removed(JointId),
+}
+
 /// A component that holds the [`ComponentId`] of the [joint] component on this entity, if any.
 ///
 /// [joint]: crate::dynamics::joints
@@ -53,82 +124,16 @@ impl JointComponentId {
     }
 }
 
-#[derive(Resource, Default)]
-struct JointGraphPluginInitialized;
-
-impl<T: Component + EntityConstraint<2>> Plugin for JointGraphPlugin<T> {
-    fn build(&self, app: &mut App) {
-        let already_initialized = app
-            .world()
-            .is_resource_added::<JointGraphPluginInitialized>();
-
-        app.init_resource::<JointGraph>();
-        app.init_resource::<JointGraphPluginInitialized>();
-
-        // Automatically add the `JointComponentId` component when the joint is added.
-        app.register_required_components::<T, JointComponentId>();
-
-        // Register hooks for adding and removing joints.
-        app.world_mut()
-            .register_component_hooks::<T>()
-            .on_add(on_add_joint)
-            .on_remove(on_remove_joint);
-
-        // Add the joint to the joint graph when it is added and the joint is not disabled.
-        app.add_observer(
-            add_joint_to_graph::<T, Add, T, (With<JointComponentId>, Without<JointDisabled>)>,
-        );
-
-        // Remove the joint from the joint graph when it is removed.
-        app.add_observer(remove_joint_from_graph::<Remove, T>);
-
-        if !already_initialized {
-            // Remove the joint from the joint graph when it is disabled.
-            app.add_observer(remove_joint_from_graph::<Add, (Disabled, JointDisabled)>);
-
-            // Remove contacts between bodies when the `JointCollisionDisabled` component is added.
-            app.add_observer(on_disable_joint_collision);
-        }
-
-        // Add the joint back to the joint graph when `Disabled` is removed.
-        app.add_observer(
-            add_joint_to_graph::<
-                T,
-                Remove,
-                Disabled,
-                (
-                    With<JointComponentId>,
-                    Or<(With<Disabled>, Without<Disabled>)>,
-                    Without<JointDisabled>,
-                ),
-            >,
-        );
-
-        // Add the joint back to the joint graph when `JointDisabled` is removed.
-        app.add_observer(add_joint_to_graph::<T, Remove, JointDisabled, With<JointComponentId>>);
-
-        app.add_systems(
-            PhysicsSchedule,
-            on_change_joint_entities::<T>
-                .in_set(PhysicsStepSystems::First)
-                .ambiguous_with(PhysicsStepSystems::First),
-        );
-    }
-}
-
 fn add_joint_to_graph<
     T: Component + EntityConstraint<2>,
-    E: EntityEvent,
-    B: Bundle,
+    E: EventPattern<Event: EntityEvent>,
     F: QueryFilter,
 >(
-    trigger: On<E, B>,
+    trigger: On<E>,
     query: Query<(&T, Has<JointCollisionDisabled>), F>,
-    mut commands: Commands,
-    mut body_islands: Query<&mut BodyIslandNode, Or<(With<Disabled>, Without<Disabled>)>>,
-    mut contact_graph: ResMut<ContactGraph>,
     mut joint_graph: ResMut<JointGraph>,
-    mut islands: Option<ResMut<PhysicsIslands>>,
+    mut joint_graph_changes: MessageWriter<JointGraphChange>,
+    #[cfg(feature = "xpbd_joints")] mut commands: Commands,
 ) {
     let entity = trigger.event_target();
 
@@ -140,33 +145,23 @@ fn add_joint_to_graph<
 
     // Add the joint to the joint graph.
     let joint_edge = JointGraphEdge::new(entity, body1, body2, collision_disabled);
-    let joint_id = joint_graph.add_joint(body1, body2, joint_edge);
+    let joint_id = joint_graph.add_joint(joint_edge);
 
-    // Link the joint to an island.
-    if let Some(islands) = &mut islands {
-        let island = islands.add_joint(
-            joint_id,
-            &mut body_islands,
-            &mut contact_graph,
-            &mut joint_graph,
-        );
-
-        // Wake up the island if it was sleeping.
-        if let Some(island) = island
-            && island.is_sleeping
-        {
-            commands.queue(WakeIslands(vec![island.id]));
-        }
+    // The bodies are now constrained, so the XPBD solver must project their velocities.
+    #[cfg(feature = "xpbd_joints")]
+    for body in [body1, body2] {
+        commands.entity(body).try_insert(XpbdVelocityProjection);
     }
+
+    // Record the change.
+    joint_graph_changes.write(JointGraphChange::Added(joint_id));
 }
 
-fn remove_joint_from_graph<E: EntityEvent, B: Bundle>(
-    trigger: On<E, B>,
-    mut commands: Commands,
-    mut body_islands: Query<&mut BodyIslandNode, Or<(With<Disabled>, Without<Disabled>)>>,
-    contact_graph: ResMut<ContactGraph>,
+fn remove_joint_from_graph<E: EventPattern<Event: EntityEvent>>(
+    trigger: On<E>,
     mut joint_graph: ResMut<JointGraph>,
-    mut islands: Option<ResMut<PhysicsIslands>>,
+    mut joint_graph_changes: MessageWriter<JointGraphChange>,
+    #[cfg(feature = "xpbd_joints")] mut commands: Commands,
 ) {
     let entity = trigger.event_target();
 
@@ -174,23 +169,21 @@ fn remove_joint_from_graph<E: EntityEvent, B: Bundle>(
         return;
     };
 
-    // Remove the joint from the island.
-    if let Some(islands) = &mut islands
-        && let Some(island) = islands.remove_joint(
-            joint.id,
-            &mut body_islands,
-            &contact_graph,
-            &mut joint_graph,
-        )
-    {
-        // Wake up the island if it was sleeping.
-        if island.is_sleeping {
-            commands.queue(WakeIslands(vec![island.id]));
-        }
-    }
+    // Record the change.
+    joint_graph_changes.write(JointGraphChange::Removed(joint.id));
+    #[cfg(feature = "xpbd_joints")]
+    let bodies = [joint.body1, joint.body2];
 
     // Remove the joint from the joint graph.
     joint_graph.remove_joint(entity);
+
+    // Stop projecting XPBD velocities for bodies that are no longer constrained by any joint.
+    #[cfg(feature = "xpbd_joints")]
+    for body in bodies {
+        if joint_graph.joints_of(body).next().is_none() {
+            commands.entity(body).try_remove::<XpbdVelocityProjection>();
+        }
+    }
 }
 
 fn on_add_joint(mut world: DeferredWorld, ctx: HookContext) {
@@ -245,11 +238,11 @@ fn on_remove_joint(mut world: DeferredWorld, ctx: HookContext) {
 }
 
 fn on_disable_joint_collision(
-    trigger: On<Add, JointCollisionDisabled>,
+    trigger: On<Add<JointCollisionDisabled>>,
     query: Query<&RigidBodyColliders>,
     joint_graph: Res<JointGraph>,
     mut contact_graph: ResMut<ContactGraph>,
-    mut constraint_graph: ResMut<ConstraintGraph>,
+    mut contact_status_changes: ResMut<ContactStatusChangeQueue>,
 ) {
     let entity = trigger.entity;
 
@@ -268,14 +261,14 @@ fn on_disable_joint_collision(
         (colliders2, body1)
     };
 
-    let contacts_to_remove: Vec<(ContactId, usize)> = colliders
+    let contacts_to_remove: Vec<ContactId> = colliders
         .iter()
         .flat_map(|collider| {
             contact_graph
                 .contact_edges_with(collider)
                 .filter_map(|edge| {
                     if edge.body1 == Some(other_body) || edge.body2 == Some(other_body) {
-                        Some((edge.id, edge.constraint_handles.len()))
+                        Some(edge.id)
                     } else {
                         None
                     }
@@ -283,29 +276,27 @@ fn on_disable_joint_collision(
         })
         .collect();
 
-    for (contact_id, num_constraints) in contacts_to_remove {
-        // Remove the contact from the constraint graph.
-        for _ in 0..num_constraints {
-            constraint_graph.pop_manifold(&mut contact_graph.edges, contact_id, body1, body2);
-        }
-
+    for contact_id in contacts_to_remove {
         // Remove the contact from the contact graph.
         let pair_key = PairKey::new(body1.index_u32(), body2.index_u32());
         contact_graph.remove_edge_by_id(&pair_key, contact_id);
+
+        // Record the contact removal.
+        contact_status_changes.push(ContactStatusChange::StoppedGeneratingConstraints {
+            contact_id,
+            body1,
+            body2,
+        });
     }
 }
 
 /// Update the joint graph when the entities of a joint change.
 fn on_change_joint_entities<T: Component + EntityConstraint<2>>(
     query: Query<(Entity, &T), Changed<T>>,
-    mut commands: Commands,
-    mut body_islands: Query<&mut BodyIslandNode, Or<(With<Disabled>, Without<Disabled>)>>,
     mut joint_graph: ResMut<JointGraph>,
-    mut contact_graph: ResMut<ContactGraph>,
-    mut islands: Option<ResMut<PhysicsIslands>>,
+    mut joint_graph_changes: MessageWriter<JointGraphChange>,
+    #[cfg(feature = "xpbd_joints")] mut commands: Commands,
 ) {
-    let mut islands_to_wake: Vec<IslandId> = Vec::new();
-
     for (entity, joint) in &query {
         let [body1, body2] = joint.entities();
         let Some(old_edge) = joint_graph.get(entity) else {
@@ -313,49 +304,39 @@ fn on_change_joint_entities<T: Component + EntityConstraint<2>>(
         };
 
         if body1 != old_edge.body1 || body2 != old_edge.body2 {
-            // Remove the joint from the island.
-            if let Some(islands) = &mut islands
-                && let Some(island) = islands.remove_joint(
-                    old_edge.id,
-                    &mut body_islands,
-                    &contact_graph,
-                    &mut joint_graph,
-                )
-            {
-                // Wake up the island if it was sleeping.
-                if island.is_sleeping {
-                    islands_to_wake.push(island.id);
-                }
-            }
+            let old_id = old_edge.id;
+            #[cfg(feature = "xpbd_joints")]
+            let old_bodies = [old_edge.body1, old_edge.body2];
 
             // Remove the old joint edge.
             if let Some(mut edge) = joint_graph.remove_joint(entity) {
+                // Record the removal.
+                joint_graph_changes.write(JointGraphChange::Removed(old_id));
+
                 // Update the edge with the new bodies.
                 edge.body1 = body1;
                 edge.body2 = body2;
 
-                // Add the joint edge.
-                let joint_id = joint_graph.add_joint(body1, body2, edge);
+                // Add the joint edge back with the new bodies.
+                let joint_id = joint_graph.add_joint(edge);
 
-                // Link the joint to an island.
-                if let Some(islands) = &mut islands {
-                    islands.add_joint(
-                        joint_id,
-                        &mut body_islands,
-                        &mut contact_graph,
-                        &mut joint_graph,
-                    );
+                // Record the addition.
+                joint_graph_changes.write(JointGraphChange::Added(joint_id));
+
+                // Move XPBD velocity projection over to the new bodies.
+                #[cfg(feature = "xpbd_joints")]
+                {
+                    for body in [body1, body2] {
+                        commands.entity(body).try_insert(XpbdVelocityProjection);
+                    }
+                    for body in old_bodies {
+                        if joint_graph.joints_of(body).next().is_none() {
+                            commands.entity(body).try_remove::<XpbdVelocityProjection>();
+                        }
+                    }
                 }
             }
         }
-    }
-
-    if !islands_to_wake.is_empty() {
-        islands_to_wake.sort_unstable();
-        islands_to_wake.dedup();
-
-        // Wake up the islands that were previously sleeping.
-        commands.queue(WakeIslands(islands_to_wake));
     }
 }
 

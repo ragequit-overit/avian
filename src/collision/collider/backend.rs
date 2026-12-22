@@ -7,7 +7,7 @@ use core::marker::PhantomData;
 #[cfg(all(feature = "collider-from-mesh", feature = "default-collider"))]
 use crate::collision::collider::cache::ColliderCache;
 use crate::{
-    collision::collider::EnlargedAabb,
+    collision::collider::{ColliderAabbMargin, EnlargedAabb},
     physics_transform::{PhysicsTransformConfig, PhysicsTransformSystems, init_physics_transform},
     prelude::*,
 };
@@ -99,6 +99,7 @@ impl<C: ScalableCollider> Plugin for ColliderBackendPlugin<C> {
         let _ = app.try_register_required_components::<C, ColliderMarker>();
         let _ = app.try_register_required_components::<C, ColliderAabb>();
         let _ = app.try_register_required_components::<C, EnlargedAabb>();
+        let _ = app.try_register_required_components::<C, ColliderAabbMargin>();
         let _ = app.try_register_required_components::<C, CollisionLayers>();
         let _ = app.try_register_required_components::<C, ColliderDensity>();
         let _ = app.try_register_required_components::<C, ColliderMassProperties>();
@@ -134,10 +135,7 @@ impl<C: ScalableCollider> Plugin for ColliderBackendPlugin<C> {
                 // Make sure the collider is initialized with the correct scale.
                 // This overwrites the scale set by the constructor, but that one is
                 // meant to be only changed after initialization.
-                entity_mut
-                    .get_mut::<C>()
-                    .unwrap()
-                    .set_scale(scale.adjust_precision(), 10);
+                entity_mut.get_mut::<C>().unwrap().set_scale(scale, 10);
 
                 let collider = entity_mut.get::<C>().unwrap();
 
@@ -190,7 +188,7 @@ impl<C: ScalableCollider> Plugin for ColliderBackendPlugin<C> {
 
         // When the `Sensor` component is added to a collider, queue its rigid body for a mass property update.
         app.add_observer(
-            |trigger: On<Add, Sensor>,
+            |trigger: On<Add<Sensor>>,
              mut commands: Commands,
              query: Query<(&ColliderMassProperties, &ColliderOf)>| {
                 if let Ok((collider_mass_properties, &ColliderOf { body })) =
@@ -211,7 +209,7 @@ impl<C: ScalableCollider> Plugin for ColliderBackendPlugin<C> {
 
         // When the `Sensor` component is removed from a collider, update its mass properties.
         app.add_observer(
-            |trigger: On<Remove, Sensor>,
+            |trigger: On<Remove<Sensor>>,
              mut collider_query: Query<
                 (Ref<C>, &ColliderDensity, &mut ColliderMassProperties),
                 Without<ColliderMassPropertiesDisabled>,
@@ -229,7 +227,7 @@ impl<C: ScalableCollider> Plugin for ColliderBackendPlugin<C> {
         // Clear the old automatic contribution immediately. The existing changed-property
         // system invalidates the owning body at the usual mass-publication boundary.
         app.add_observer(
-            |trigger: On<Add, ColliderMassPropertiesDisabled>,
+            |trigger: On<Add<ColliderMassPropertiesDisabled>>,
              mut query: Query<&mut ColliderMassProperties, With<C>>| {
                 if let Ok(mut properties) = query.get_mut(trigger.entity) {
                     properties.set_if_neq(ColliderMassProperties::ZERO);
@@ -240,7 +238,7 @@ impl<C: ScalableCollider> Plugin for ColliderBackendPlugin<C> {
         // Reuse the updater's existing density invalidation without changing its value.
         // Unlike removal messages, this survives app updates while physics is not running.
         app.add_observer(
-            |trigger: On<Remove, ColliderMassPropertiesDisabled>,
+            |trigger: On<Remove<ColliderMassPropertiesDisabled>>,
              mut query: Query<&mut ColliderDensity, With<C>>| {
                 if let Ok(mut density) = query.get_mut(trigger.entity) {
                     density.set_changed();
@@ -496,9 +494,9 @@ pub fn update_collider_scale<C: ScalableCollider>(
         // Update collider scale for root bodies
         for (transform, mut collider) in &mut colliders.p0() {
             #[cfg(feature = "2d")]
-            let scale = transform.scale.truncate().adjust_precision();
+            let scale = transform.scale.truncate();
             #[cfg(feature = "3d")]
-            let scale = transform.scale.adjust_precision();
+            let scale = transform.scale;
             if scale != collider.scale() {
                 // TODO: Support configurable subdivision count for shapes that
                 //       can't be represented without approximations after scaling.
