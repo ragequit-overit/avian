@@ -28,6 +28,8 @@ mod proxy_key;
 mod traverse;
 mod tree;
 mod update;
+#[cfg(all(test, feature = "default-collider"))]
+pub(crate) use update::site_admission::routing;
 
 pub use diagnostics::ColliderTreeDiagnostics;
 pub use obvhs_ext::Bvh2Ext;
@@ -68,7 +70,11 @@ impl<C: AnyCollider> Plugin for ColliderTreePlugin<C> {
         app.add_plugins(ColliderTreeUpdatePlugin::<C>::default());
 
         // Add plugin for optimizing trees tp maintain good query performance.
-        if !app.is_plugin_added::<ColliderTreeOptimizationPlugin>() {
+        #[cfg(all(test, feature = "default-collider"))]
+        let optimize = !app.world().contains_resource::<routing::ClosedStep>();
+        #[cfg(not(all(test, feature = "default-collider")))]
+        let optimize = true;
+        if optimize && !app.is_plugin_added::<ColliderTreeOptimizationPlugin>() {
             app.add_plugins(ColliderTreeOptimizationPlugin);
         }
 

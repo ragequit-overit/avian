@@ -51,6 +51,9 @@ where
 fn collect_collision_pairs<H: CollisionHooks>(
     trees: ResMut<ColliderTrees>,
     moved_proxies: Res<MovedProxies>,
+    #[cfg(all(test, feature = "default-collider"))] routed: Option<
+        crate::collider_tree::routing::Reads,
+    >,
     hooks: StaticSystemParam<H>,
     par_commands: ParallelCommands,
     mut contact_graph: ResMut<ContactGraph>,
@@ -62,6 +65,36 @@ fn collect_collision_pairs<H: CollisionHooks>(
     let start = crate::utils::Instant::now();
 
     let hooks = hooks.into_inner();
+    let mut collect = |trees: &ColliderTrees, moved: &MovedProxies| {
+        collect_from_trees(
+            trees,
+            moved,
+            &hooks,
+            &par_commands,
+            &mut contact_graph,
+            &joint_graph,
+        );
+    };
+    #[cfg(all(test, feature = "default-collider"))]
+    if let Some(sites) = routed {
+        sites.collect(collect);
+        diagnostics.broad_phase += start.elapsed();
+        return;
+    }
+    collect(&trees, &moved_proxies);
+    diagnostics.broad_phase += start.elapsed();
+}
+
+// Local keys never leave this call, including the parallel drain and both
+// lookups used to build a graph edge.
+fn collect_from_trees(
+    trees: &ColliderTrees,
+    moved_proxies: &MovedProxies,
+    hooks: &impl CollisionHooks,
+    par_commands: &ParallelCommands,
+    contact_graph: &mut ContactGraph,
+    joint_graph: &JointGraph,
+) {
     let mut broad_collision_pairs = Vec::<(ColliderTreeProxyKey, ColliderTreeProxyKey)>::new();
 
     // Perform tree queries for all moving proxies.
@@ -96,11 +129,11 @@ fn collect_collision_pairs<H: CollisionHooks>(
                         proxy_type1,
                         proxy_aabb1,
                         proxy1,
-                        &moved_proxies,
-                        &hooks,
+                        moved_proxies,
+                        hooks,
                         &mut commands,
-                        &contact_graph,
-                        &joint_graph,
+                        contact_graph,
+                        joint_graph,
                         &mut pairs,
                     );
 
@@ -113,11 +146,11 @@ fn collect_collision_pairs<H: CollisionHooks>(
                         proxy_type1,
                         proxy_aabb1,
                         proxy1,
-                        &moved_proxies,
-                        &hooks,
+                        moved_proxies,
+                        hooks,
                         &mut commands,
-                        &contact_graph,
-                        &joint_graph,
+                        contact_graph,
+                        joint_graph,
                         &mut pairs,
                     );
 
@@ -132,11 +165,11 @@ fn collect_collision_pairs<H: CollisionHooks>(
                             proxy_type1,
                             proxy_aabb1,
                             proxy1,
-                            &moved_proxies,
-                            &hooks,
+                            moved_proxies,
+                            hooks,
                             &mut commands,
-                            &contact_graph,
-                            &joint_graph,
+                            contact_graph,
+                            joint_graph,
                             &mut pairs,
                         );
                     }
@@ -150,11 +183,11 @@ fn collect_collision_pairs<H: CollisionHooks>(
                         proxy_type1,
                         proxy_aabb1,
                         proxy1,
-                        &moved_proxies,
-                        &hooks,
+                        moved_proxies,
+                        hooks,
                         &mut commands,
-                        &contact_graph,
-                        &joint_graph,
+                        contact_graph,
+                        joint_graph,
                         &mut pairs,
                     );
                 }
@@ -202,8 +235,6 @@ fn collect_collision_pairs<H: CollisionHooks>(
             );
         });
     }
-
-    diagnostics.broad_phase += start.elapsed();
 }
 
 #[inline]

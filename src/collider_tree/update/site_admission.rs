@@ -1,4 +1,5 @@
-//! Private observer composition. No physics schedule runs with these sites.
+//! Private observer composition, also used by the closed scheduled tests.
+pub(crate) mod routing;
 use super::*;
 use ColliderTreeProxyFlags as Flags;
 use ColliderTreeProxyKey as Key;
@@ -6,14 +7,14 @@ use ColliderTreeType as Kind;
 
 #[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
 #[component(immutable)]
-struct Site {
+pub(super) struct Site {
     root: Entity,
     generation: u64,
 }
 
 #[derive(Component)]
 #[component(immutable)]
-struct OwnedBy(Entity);
+pub(super) struct OwnedBy(Entity);
 
 #[derive(Default)]
 struct Space {
@@ -21,6 +22,8 @@ struct Space {
     trees: ColliderTrees,
     moves: MovedProxies,
     scratch: EnlargedProxies,
+    retry: bool,
+    visits: core::sync::atomic::AtomicUsize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,7 +35,8 @@ struct Admission {
 }
 
 #[derive(Resource, Default)]
-struct Sites {
+pub(super) struct Sites {
+    awaiting_refit: bool,
     spaces: [Space; 2],
     generation: u64,
     live: HashMap<Entity, Admission>,
@@ -97,6 +101,14 @@ fn resolve(
 }
 
 impl Sites {
+    // A retag does not move the owner's existing self or child proxies.
+    fn owner_agrees(&self, request: &Admission) -> bool {
+        !self
+            .live
+            .values()
+            .any(|old| old.owner == request.owner && old.site != request.site)
+    }
+
     fn occupy(&mut self, index: usize, root: Entity) -> Site {
         let space = &mut self.spaces[index];
         assert!(space.trees.iter_trees().all(|t| t.proxies.is_empty()));
@@ -217,10 +229,7 @@ impl Storage for Sites {
                         body == a.owner
                             && membership.retains::<RigidBody>(body)
                             && matches!(bindings.get(body), Ok((_, _, _, true)))
-                    }) && !sites
-                        .live
-                        .values()
-                        .any(|old| old.owner == a.owner && old.site != a.site)
+                    }) && sites.owner_agrees(a)
                 }),
             Change::Withdraw => sites.live.get(&collider).copied().filter(|a| a.key == key),
         };
@@ -1631,3 +1640,5 @@ fn self_migration(ordinary: bool, invalid: bool, edit: Migration) {
         }
     }
 }
+
+mod site_routing;
