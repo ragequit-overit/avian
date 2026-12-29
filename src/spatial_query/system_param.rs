@@ -1,4 +1,4 @@
-use crate::{collider_tree::ColliderTrees, collision::collider::contact_query, prelude::*};
+use crate::{collision::collider::contact_query, prelude::*};
 use bevy::{ecs::system::SystemParam, prelude::*};
 use parry::query::ShapeCastOptions;
 
@@ -60,8 +60,7 @@ use parry::query::ShapeCastOptions;
 pub struct SpatialQuery<'w, 's> {
     colliders: Query<'w, 's, (&'static Position, &'static Rotation, &'static Collider)>,
     aabbs: Query<'w, 's, &'static ColliderAabb>,
-    collider_trees: Option<Res<'w, ColliderTrees>>,
-    pub(crate) selection: Option<crate::collider_tree::routing::Selection<'w, 's>>,
+    pub(crate) selection: crate::collider_tree::routing::Selection<'w, 's>,
     #[cfg(feature = "debug-plugin")]
     tracked_queries: Option<Res<'w, TrackedSpatialQueries>>,
 }
@@ -69,18 +68,9 @@ pub struct SpatialQuery<'w, 's> {
 impl SpatialQuery<'_, '_> {
     #[inline]
     fn for_each_tree(&self, mut visit: impl FnMut(&crate::collider_tree::ColliderTree)) {
-        let trees = match &self.selection {
-            Some(route) => route.trees(),
-            None => self
-                .collider_trees
-                .as_deref()
-                .expect("missing ColliderTrees"),
-        };
-        for tree in trees.iter_trees() {
+        for tree in self.selection.trees().iter_trees() {
             #[cfg(test)]
-            if let Some(route) = &self.selection {
-                route.visit(tree);
-            }
+            self.selection.visit(tree);
             visit(tree);
         }
     }
@@ -90,7 +80,7 @@ impl SpatialQuery<'_, '_> {
         status: Option<&crate::collider_tree::SiteCastStatus>,
         cast: impl FnOnce(&Self),
     ) -> bool {
-        if self.selection.is_none() {
+        if !self.selection.routed() {
             cast(self);
             return true;
         }

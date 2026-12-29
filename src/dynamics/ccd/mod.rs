@@ -603,6 +603,7 @@ fn solve_continuous(
     mut bodies: ResMut<SolverBodies>,
     trees: Option<Res<ColliderTrees>>,
     routed: Option<Res<crate::collider_tree::Sites>>,
+    #[cfg(test)] bound: Query<&crate::collider_tree::Site>,
     #[cfg(test)] mut trace: Option<ResMut<crate::collider_tree::routing::Sweeps>>,
     mut contact_graph: ResMut<ContactGraph>,
     time: Res<Time>,
@@ -781,7 +782,7 @@ fn solve_continuous(
                 #[cfg(test)]
                 {
                     if let Some(route) = &routed {
-                        route.check_entry(fast.entity, tree);
+                        route.check_entry(*bound.get(fast.entity).unwrap(), tree);
                     }
                     let kind = trees
                         .iter_trees()

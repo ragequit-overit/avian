@@ -1335,3 +1335,178 @@ fn site_api_local_callback_limit() {
         assert_eq!(visits(w), [4, 4]);
     }
 }
+
+#[test]
+fn site_api_compound_admission() {
+    let mut counts = vec![];
+    for n in [8, 16, 32] {
+        let (mut app, [a, _]) = combined(true);
+        let w = app.world_mut();
+        let visits = |w: &mut World| core::mem::take(&mut w.resource_mut::<Sites>().sibling_visits);
+        let body = spawn(w, (a, RigidBody::Static));
+        let children: Vec<_> = (0..n)
+            .map(|_| spawn(w, (OwnedBy(body), ChildOf(body), ball())))
+            .collect();
+        let enrollment = visits(w);
+        w.entity_mut(body).insert(RigidBody::Static);
+        w.flush();
+        let refresh = visits(w);
+        w.entity_mut(body).insert(RigidBody::Kinematic);
+        w.flush();
+        let migration = visits(w);
+        assert!(
+            children
+                .iter()
+                .all(|&e| key(w, e).tree_type() == Kind::Kinematic)
+        );
+        counts.push((n, enrollment, refresh, migration));
+    }
+    eprintln!("compound sibling visits {counts:?}");
+    assert!(
+        counts
+            .iter()
+            .all(|&(n, initial, refresh, migration)| initial <= n
+                && refresh <= n
+                && migration <= n)
+    );
+}
+
+#[test]
+fn site_api_compound_refused_migration() {
+    for invalid in [true, false] {
+        let (mut app, [a, _]) = held();
+        let w = app.world_mut();
+        let body = spawn(w, (a, RigidBody::Static));
+        let n = maintenance::SLOTS;
+        let children: Vec<_> = (0..n)
+            .map(|_| spawn(w, (OwnedBy(body), ChildOf(body), ball())))
+            .collect();
+        let blocker = if invalid {
+            w.entity_mut(children[n - 1]).remove::<OwnedBy>();
+            None
+        } else {
+            Some(spawn(w, (a, RigidBody::Kinematic, ball())))
+        };
+        w.flush();
+        let before = snapshot(w);
+        w.resource_mut::<Sites>().sibling_visits = 0;
+        w.entity_mut(body).insert(RigidBody::Kinematic);
+        w.flush();
+        assert_eq!(snapshot(w), before);
+        let count = w.resource::<Sites>().sibling_visits;
+        eprintln!("invalid sibling={invalid}, refused migration visits {count}");
+        assert_eq!(count, n);
+        if let Some(other) = blocker {
+            assert_eq!(Site::error(w), Some(SiteError::Capacity(body)));
+            w.despawn(other);
+        } else {
+            assert_eq!(Site::error(w), Some(SiteError::Binding(body)));
+            w.entity_mut(children[n - 1]).insert(OwnedBy(body));
+        }
+        w.flush();
+        w.entity_mut(body).insert(RigidBody::Kinematic);
+        w.flush();
+        assert!(
+            children
+                .iter()
+                .all(|&e| key(w, e).tree_type() == Kind::Kinematic)
+        );
+    }
+}
+
+#[test]
+fn site_api_distinct_overflow() {
+    let (mut app, [mut a, b]) = held();
+    let sizes = |w: &World| {
+        let s = w.resource::<Sites>();
+        let space = &s.spaces[0];
+        let t = &space.trees.static_tree;
+        let input = &space.inputs[Kind::Static as usize];
+        (
+            (s.live.len(), s.live.capacity()),
+            (s.owners.len(), s.owners.capacity()),
+            (
+                t.proxies.len(),
+                t.proxies.capacity(),
+                maintenance::bytes(t),
+                space.moves.proxies.capacity(),
+                input.revision,
+                input.dirty.retained_bytes(),
+                space
+                    .scratch
+                    .bit_vec_for_type(Kind::Static)
+                    .global
+                    .block_capacity(),
+            ),
+        )
+    };
+    let mut warmed = None;
+    let peer = wall(app.world_mut(), b, 0., 1.);
+    for _ in 0..3 {
+        let w = app.world_mut();
+        let mut row: Vec<_> = (0..maintenance::SLOTS)
+            .map(|i| wall(w, a, i as Real, 1.))
+            .collect();
+        let before = sizes(w);
+        let snapshot_before = snapshot(w);
+        let mut extras = vec![];
+        for i in 0..64 {
+            let e = wall(w, a, i as Real, 1.);
+            w.entity_mut(e).insert(slab(1.));
+            w.flush();
+            assert_eq!(key(w, e), Key::PLACEHOLDER);
+            assert_eq!(Site::error(w), Some(SiteError::Capacity(e)));
+            extras.push(e);
+            extras.push(spawn(w, (a, RigidBody::Static)));
+            extras.push(spawn(w, (a, RigidBody::Static, ColliderDisabled, ball())));
+        }
+        assert!(
+            extras
+                .iter()
+                .all(|&e| w.get::<BodySite>(e).unwrap().0 == Some(a))
+        );
+        eprintln!(
+            "distinct overflow {before:?} -> {:?}, body bytes {}",
+            sizes(w),
+            size_of::<BodySite>()
+        );
+        assert_eq!(sizes(w), before);
+        assert_eq!(snapshot(w), snapshot_before);
+        // HashMap::capacity subtracts tombstones. Compare the high water
+        // across retirements and require exact stability during refusal.
+        let high = warmed.get_or_insert(before);
+        assert!(before.0.1 <= high.0.1 && before.1.1 <= high.1.1);
+        assert_eq!(before.2, high.2);
+        let time = w.resource::<Time<Physics>>().elapsed();
+        app.update();
+        let w = app.world_mut();
+        assert_eq!(w.resource::<Time<Physics>>().elapsed(), time);
+        assert!(!available(w, a));
+        let retry = extras.swap_remove(0);
+        for e in extras {
+            w.despawn(e);
+        }
+        let old = row.pop().unwrap();
+        let hole = key(w, old);
+        w.despawn(old);
+        w.flush();
+        w.entity_mut(retry).insert(slab(1.));
+        w.flush();
+        assert_eq!(key(w, retry), hole);
+        row.push(retry);
+        app.update();
+        let w = app.world_mut();
+        assert!(available(w, a) && available(w, b));
+        assert!(w.resource::<Sites>().live.contains_key(&peer));
+        for e in row {
+            w.despawn(e);
+        }
+        w.flush();
+        assert_eq!(sizes(w).0.0, 1);
+        assert_eq!(sizes(w).1.0, 1);
+        a.close(w).unwrap();
+        let fresh = Site::open(w, a.root).unwrap();
+        assert_ne!(fresh, a);
+        a = fresh;
+    }
+}

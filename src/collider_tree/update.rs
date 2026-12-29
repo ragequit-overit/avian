@@ -103,6 +103,7 @@ trait Storage: 'static {
     fn validate_insertion(
         _: &mut SystemParamItem<Self::Trees>,
         _: Entity,
+        _: impl FnOnce() -> bool,
         _: impl Fn(Entity) -> Option<ColliderTreeProxyKey>,
     ) -> bool {
         true
@@ -416,10 +417,18 @@ impl<C: AnyCollider> ColliderTreeUpdatePlugin<C> {
         // Case 1
         app.add_observer(
             |event: On<Insert<(C, ColliderOf)>>,
+             components: &Components,
              mut insertion: TreeInsertion<S, (With<C>, Without<ColliderDisabled>)>| {
-                if S::validate_insertion(&mut insertion.trees, event.entity, |e| {
-                    insertion.collider_query.get(e).ok().map(|data| *data.2)
-                }) {
+                if S::validate_insertion(
+                    &mut insertion.trees,
+                    event.entity,
+                    || {
+                        components
+                            .valid_component_id::<C>()
+                            .is_some_and(|id| event.trigger().components.contains(&id))
+                    },
+                    |e| insertion.collider_query.get(e).ok().map(|data| *data.2),
+                ) {
                     insertion.add(event.entity, Membership::Current);
                 }
             },

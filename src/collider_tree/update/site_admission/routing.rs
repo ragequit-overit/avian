@@ -73,10 +73,10 @@ impl Authority<'_, '_> {
     // too, even if publication failed before obtaining a native key.
     fn links(&self, sites: &Sites) -> Result<(), SiteError> {
         for body in &self.body_entities {
-            let Ok((Some(site), None, _, _)) = self.bindings.get(body) else {
+            let Ok((Some(site), None, _, _, Some(retained))) = self.bindings.get(body) else {
                 return Err(SiteError::Binding(body));
             };
-            if !sites.owns(*site) || sites.bodies.get(&body) != Some(site) {
+            if !sites.owns(*site) || retained.0 != Some(*site) {
                 return Err(SiteError::Binding(body));
             }
         }
@@ -297,8 +297,7 @@ impl Sites {
     }
 
     #[cfg(test)]
-    pub(crate) fn check_entry(&self, body: Entity, tree: &ColliderTree) {
-        let site = self.bodies[&body];
+    pub(crate) fn check_entry(&self, site: Site, tree: &ColliderTree) {
         assert!(self.spaces.iter().any(|s| s.id == Some(site)
             && s.trees.iter_trees().any(|t| core::ptr::eq(t,tree))));
     }
@@ -333,6 +332,7 @@ pub(super) struct Preflight<'w, 's> {
 impl Preflight<'_, '_> {
     fn check(&self, sites: &Sites) -> Result<(), SiteError> {
         let auth = &self.authority;
+        let bound = |e: Entity| auth.bindings.get(e).ok()?.4?.0;
         if self.maintenance.is_some() {
             maintenance::check_settings(self.settings.as_deref().unwrap());
             #[cfg(test)]
@@ -368,10 +368,7 @@ impl Preflight<'_, '_> {
             let agree = |[a, b]: [Entity; 2]| {
                 auth.bodies.contains(a)
                     && auth.bodies.contains(b)
-                    && sites
-                        .bodies
-                        .get(&a)
-                        .is_some_and(|s| sites.bodies.get(&b) == Some(s))
+                    && bound(a).is_some_and(|s| bound(b) == Some(s))
             };
             let mut checked = 0;
             macro_rules! check_joints {
@@ -381,8 +378,7 @@ impl Preflight<'_, '_> {
                         let endpoints = joint.entities();
                         if !agree(endpoints)
                             || !self.joints.bodies_of(e).is_some_and(|old| {
-                                agree(old)
-                                    && sites.bodies.get(&old[0]) == sites.bodies.get(&endpoints[0])
+                                agree(old) && bound(old[0]) == bound(endpoints[0])
                             })
                         {
                             return Err(SiteError::Joint(e));
@@ -423,10 +419,10 @@ impl Preflight<'_, '_> {
             if a.site != b.site
                 || pair
                     .body1
-                    .is_some_and(|e| e != a.owner || sites.bodies.get(&e) != Some(&a.site))
+                    .is_some_and(|e| e != a.owner || bound(e) != Some(a.site))
                 || pair
                     .body2
-                    .is_some_and(|e| e != b.owner || sites.bodies.get(&e) != Some(&b.site))
+                    .is_some_and(|e| e != b.owner || bound(e) != Some(b.site))
             {
                 return Err(SiteError::Contact);
             }
@@ -467,47 +463,65 @@ pub(super) fn may_advance(sites: Res<Sites>) -> bool {
 
 #[derive(SystemParam)]
 pub(crate) struct Selection<'w, 's> {
-    sites: Res<'w, Sites>,
+    // Require exactly one backing resource. A failed fetch propagates
+    // through nested parameters, including Option<MoveAndSlide>.
+    storage: Single<
+        'w,
+        's,
+        AnyOf<(&'static ColliderTrees, &'static Sites)>,
+        With<bevy::ecs::resource::IsResource>,
+    >,
     index: Local<'s, Option<usize>>,
     #[cfg(test)]
     checks: Option<Res<'w, Checks>>,
 }
 
 impl Selection<'_, '_> {
-    pub(crate) fn enter(&mut self, site: Site) -> Result<(), SiteError> {
+    pub(crate) fn routed(&self) -> bool {
+        self.storage.1.is_some()
+    }
+
+    fn enter(&mut self, site: Site) -> Result<(), SiteError> {
         #[cfg(test)]
         if let Some(c) = &self.checks {
             c.selections.fetch_add(1, Ordering::Relaxed);
         }
-        let i = self.sites.published(site)?;
+        let i = self
+            .storage
+            .1
+            .ok_or(SiteError::Unavailable)?
+            .published(site)?;
         *self.index = Some(i);
         Ok(())
     }
 
-    pub(crate) fn leave(&mut self) {
+    fn leave(&mut self) {
         *self.index = None;
     }
 
     fn space(&self) -> &Space {
-        &self.sites.spaces[self
+        &self.storage.1.expect("site mode required").spaces[self
             .index
             .expect("unqualified spatial query in a routed step")]
     }
 
     pub(crate) fn trees(&self) -> &ColliderTrees {
-        &self.space().trees
+        self.storage.0.unwrap_or_else(|| &self.space().trees)
     }
 
     #[cfg(test)]
     pub(crate) fn visit(&self, tree: &ColliderTree) {
+        if !self.routed() {
+            return;
+        }
         let space = self.space();
         assert!(space.trees.iter_trees().any(|t| core::ptr::eq(t, tree)));
         space.visits.fetch_add(1, Ordering::Relaxed);
     }
 
-    pub(crate) fn proxy(&self, entity: Entity) -> Option<(Key, &ColliderTreeProxy, Aabb)> {
+    fn proxy(&self, entity: Entity) -> Option<(Key, &ColliderTreeProxy, Aabb)> {
         let space = self.space();
-        let a = self.sites.live.get(&entity)?;
+        let a = self.storage.1.unwrap().live.get(&entity)?;
         if Some(a.site) != space.id {
             return None;
         }
@@ -534,14 +548,8 @@ impl<T> Drop for Scope<'_, T> {
 impl MoveAndSlide<'_, '_> {
     /// Runs a complete slide, including nested spatial requests, in one site.
     pub fn at_site<T>(&mut self, site: Site, run: impl FnOnce(&Self) -> T) -> Result<T, SiteError> {
-        self.spatial_query
-            .selection
-            .as_mut()
-            .ok_or(SiteError::Unavailable)?
-            .enter(site)?;
-        let scoped = Scope(self, |m| {
-            m.spatial_query.selection.as_mut().unwrap().leave()
-        });
+        self.spatial_query.selection.enter(site)?;
+        let scoped = Scope(self, |m| m.spatial_query.selection.leave());
         Ok(run(scoped.0))
     }
 }
@@ -550,11 +558,8 @@ impl SpatialQuery<'_, '_> {
     /// Borrows this query for one published site. The callback only runs
     /// when service is available. A local miss is returned inside Ok.
     pub fn at_site<T>(&mut self, site: Site, run: impl FnOnce(&Self) -> T) -> Result<T, SiteError> {
-        self.selection
-            .as_mut()
-            .ok_or(SiteError::Unavailable)?
-            .enter(site)?;
-        let scoped = Scope(self, |q| q.selection.as_mut().unwrap().leave());
+        self.selection.enter(site)?;
+        let scoped = Scope(self, |q| q.selection.leave());
         Ok(run(scoped.0))
     }
 
@@ -562,10 +567,7 @@ impl SpatialQuery<'_, '_> {
     /// native leaf. A local key alone never authorizes a lookup.
     /// Panics outside a qualified callback.
     pub fn site_proxy(&self, entity: Entity) -> Option<(Key, &ColliderTreeProxy, Aabb)> {
-        self.selection
-            .as_ref()
-            .expect("site mode required")
-            .proxy(entity)
+        self.selection.proxy(entity)
     }
 
     /// Inside [Self::at_site], traverses native local trees, shrinking the
@@ -578,10 +580,11 @@ impl SpatialQuery<'_, '_> {
         mut limit: f32,
         mut test: impl FnMut(Key, &ColliderTreeProxy, f32) -> f32,
     ) -> Option<(Key, f32)> {
-        let route = self.selection.as_ref().expect("site mode required");
+        let route = &self.selection;
+        let trees = &route.space().trees;
         let mut closest = None;
         for kind in Kind::ALL {
-            let tree = route.trees().tree_for_type(kind);
+            let tree = trees.tree_for_type(kind);
             #[cfg(test)]
             route.visit(tree);
             if let Some((id, d)) = tree.ray_traverse_closest(ray, limit, |id| {

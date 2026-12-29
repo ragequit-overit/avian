@@ -1,12 +1,18 @@
 use super::avian::{
     collider_tree::{
-        ColliderTreeProxyKey as Key, ColliderTrees, OwnedBy, Site, SiteCastStatus, SiteError,
+        ColliderTreeProxyFlags as Flags, ColliderTreeProxyKey as Key, ColliderTrees, OwnedBy, Site,
+        SiteCastStatus, SiteError,
     },
+    collision::collider::EnlargedAabb,
     math::{RVector, Real},
     prelude::*,
 };
 use super::{Dir, Ray, Rot, Vector, ball, slab};
-use bevy::{ecs::system::RunSystemOnce, prelude::*, time::TimeUpdateStrategy};
+use bevy::{
+    ecs::{entity_disabling::Disabled, system::RunSystemOnce},
+    prelude::*,
+    time::TimeUpdateStrategy,
+};
 use core::time::Duration;
 fn base() -> App {
     let mut app = App::new();
@@ -129,6 +135,36 @@ struct Frame {
     edges: Vec<(usize, bool)>,
 }
 
+fn frame(w: &World, body: Entity, walls: &[Entity], before: f32) -> Frame {
+    assert_eq!(w.get::<ComputedMass>(body).unwrap().value(), 1.);
+    let velocity = w.get::<LinearVelocity>(body).unwrap().0;
+    let mut frame = Frame {
+        position: w.get::<Position>(body).unwrap().0,
+        velocity,
+        net: velocity.x - before,
+        contact: Vector::ZERO,
+        absolute: 0.,
+        edges: vec![],
+    };
+    for p in w.resource::<ContactGraph>().contact_pairs_with(body) {
+        assert_eq!((p.body1, p.body2), (Some(p.collider1), Some(p.collider2)));
+        let first = p.collider1 == body;
+        let other = if first { p.collider2 } else { p.collider1 };
+        frame.edges.push((
+            walls.iter().position(|&e| e == other).unwrap(),
+            p.is_touching(),
+        ));
+        frame.contact += if first { -1. } else { 1. } * p.total_normal_impulse();
+        frame.absolute += p
+            .manifolds
+            .iter()
+            .flat_map(|m| &m.points)
+            .map(|p| p.normal_impulse.abs())
+            .sum::<f32>();
+    }
+    frame
+}
+
 fn trace(routed: bool, order: &[usize], fast: bool, far: bool) -> [Vec<Frame>; 2] {
     let mut app = start(routed);
     let w = app.world_mut();
@@ -160,33 +196,7 @@ fn trace(routed: bool, order: &[usize], fast: bool, far: bool) -> [Vec<Frame>; 2
         assert_eq!(Site::error(w), (!routed).then_some(SiteError::Unavailable));
         for &i in order {
             let body = balls[i];
-            assert_eq!(w.get::<ComputedMass>(body).unwrap().value(), 1.);
-            let velocity = w.get::<LinearVelocity>(body).unwrap().0;
-            let mut frame = Frame {
-                position: w.get::<Position>(body).unwrap().0,
-                velocity,
-                net: velocity.x - before[i].unwrap(),
-                contact: Vector::ZERO,
-                absolute: 0.,
-                edges: vec![],
-            };
-            for p in w.resource::<ContactGraph>().contact_pairs_with(body) {
-                assert_eq!((p.body1, p.body2), (Some(p.collider1), Some(p.collider2)));
-                let first = p.collider1 == body;
-                let other = if first { p.collider2 } else { p.collider1 };
-                frame.edges.push((
-                    walls.iter().position(|&e| e == other).unwrap(),
-                    p.is_touching(),
-                ));
-                frame.contact += if first { -1. } else { 1. } * p.total_normal_impulse();
-                frame.absolute += p
-                    .manifolds
-                    .iter()
-                    .flat_map(|m| &m.points)
-                    .map(|p| p.normal_impulse.abs())
-                    .sum::<f32>();
-            }
-            traces[i].push(frame);
+            traces[i].push(frame(w, body, &walls, before[i].unwrap()));
         }
     }
     traces
@@ -682,4 +692,239 @@ fn custom_hooks_and_caster_ownership() {
         w.get::<SiteCastStatus>(caster).unwrap().result(),
         Err(SiteError::Binding(caster))
     );
+}
+
+fn reenable<M: Component + Default>(grow: bool) {
+    let mut app = start(true);
+    let w = app.world_mut();
+    let a = open(w);
+    let b = open(w);
+    let target = wall(w, Some(a), 0., 0.125);
+    let peer = wall(w, Some(b), 0., 0.125);
+    assert_eq!(w.get::<Key>(target), w.get::<Key>(peer));
+    app.update();
+    let w = app.world_mut();
+    let original = *w.get::<ColliderAabb>(target).unwrap();
+    let prior = w.resource::<Time<Physics>>().elapsed();
+    w.entity_mut(target).insert(M::default());
+    w.flush();
+    assert_eq!(w.get::<Key>(target), Some(&Key::PLACEHOLDER));
+    if grow {
+        *w.get_mut::<Collider>(target).unwrap() = slab(2.);
+    } else {
+        w.get_mut::<Position>(target).unwrap().0.x += 8.;
+    }
+    app.update();
+    let w = app.world_mut();
+    let time = w.resource::<Time<Physics>>().elapsed();
+    assert_eq!(time - prior, Duration::from_secs_f32(1. / 64.));
+    assert_eq!(read(w, a), Ok(None));
+    w.entity_mut(target).remove::<M>();
+    w.flush();
+    assert!(read(w, a).is_err());
+    let bullet = grow.then(|| mover(w, Some(a), true));
+    app.update();
+    let w = app.world_mut();
+    assert_eq!(
+        w.resource::<Time<Physics>>().elapsed() - time,
+        Duration::from_secs_f32(1. / 64.)
+    );
+    assert_eq!(Site::error(w), None);
+    let tight = *w.get::<ColliderAabb>(target).unwrap();
+    let enlarged = w.get::<EnlargedAabb>(target).unwrap().get();
+    let (leaf, hit) = w
+        .run_system_once(move |mut q: SpatialQuery| {
+            q.at_site(a, |q| {
+                let (_, _, leaf) = q.site_proxy(target).unwrap();
+                let origin = if grow {
+                    -RVector::X * 2. + RVector::Y * 0.75
+                } else {
+                    RVector::X * 6.
+                };
+                let filter = SpatialQueryFilter::default().with_excluded_entities(bullet);
+                (
+                    leaf,
+                    q.cast_ray(origin, Dir::X, 4., true, &filter)
+                        .map(|h| h.entity),
+                )
+            })
+            .unwrap()
+        })
+        .unwrap();
+    assert_eq!(read(w, b), Ok(Some(peer)));
+    assert_eq!(w.get::<Key>(target), w.get::<Key>(peer));
+    assert_eq!(w.get::<ColliderAabb>(peer), Some(&original));
+    assert!(enlarged.contains(&tight));
+    assert!(
+        leaf.min.x <= enlarged.min.x
+            && leaf.max.x >= enlarged.max.x
+            && leaf.min.y <= enlarged.min.y
+            && leaf.max.y >= enlarged.max.y
+    );
+    assert_eq!(
+        hit,
+        Some(target),
+        "tight={tight:?} enlarged={enlarged:?} leaf={leaf:?}"
+    );
+    if let Some(e) = bullet {
+        assert!(tight.min.y <= -2. && tight.max.y >= 2.);
+        let [control, _] = trace(false, &[0], true, true);
+        let first = frame(w, e, &[target], 128.);
+        assert_eq!(first, control[0]);
+        app.update();
+        assert_eq!(
+            frame(app.world(), e, &[target], first.velocity.x),
+            control[1]
+        );
+    } else {
+        assert!(tight.min.x > 7. && leaf.min.x > 7.);
+        assert_eq!(read(w, a), Ok(None));
+    }
+}
+
+#[test]
+fn reenabled_shape_sweep() {
+    reenable::<ColliderDisabled>(true);
+    reenable::<Disabled>(true);
+}
+
+#[test]
+fn reenabled_static_pose() {
+    reenable::<ColliderDisabled>(false);
+    reenable::<Disabled>(false);
+}
+
+#[test]
+fn optional_spatial_parameters() {
+    fn inspect(w: &mut World, site: Option<Site>) -> (bool, bool) {
+        w.run_system_once(move |q: Option<SpatialQuery>, m: Option<MoveAndSlide>| {
+            let available = (q.is_some(), m.is_some());
+            if let (Some(mut q), Some(mut m)) = (q, m) {
+                let cast = |q: &SpatialQuery| {
+                    q.cast_ray(RVector::ZERO, Dir::X, 4., true, &default())
+                        .is_some()
+                };
+                if let Some(a) = site {
+                    assert!(q.at_site(a, cast).unwrap());
+                    assert!(m.at_site(a, |m| cast(&m.spatial_query)).unwrap());
+                } else {
+                    assert!(cast(&q) && cast(&m.spatial_query));
+                }
+            }
+            available
+        })
+        .unwrap()
+    }
+    let mut empty = World::new();
+    empty.init_resource::<PhysicsLengthUnit>();
+    assert_eq!(inspect(&mut empty, None), (false, false));
+    for routed in [false, true] {
+        let mut app = start(routed);
+        let w = app.world_mut();
+        let site = routed.then(|| open(w));
+        wall(w, site, 2., 1.);
+        app.update();
+        assert_eq!(inspect(app.world_mut(), site), (true, true));
+    }
+}
+
+#[test]
+fn body_marker_republication() {
+    let mut app = start(true);
+    let w = app.world_mut();
+    let a = open(w);
+    let b = open(w);
+    let body = wall(w, Some(a), 2., 1.);
+    let peer = wall(w, Some(b), 2., 1.);
+    let children = [0, 1].map(|_| spawn(w, None, (OwnedBy(body), ChildOf(body), ball())));
+    let check_flags = move |w: &mut World, disabled: bool| {
+        w.run_system_once(move |mut q: SpatialQuery| {
+            q.at_site(a, |q| {
+                for e in [body, children[0], children[1]] {
+                    let (_, p, _) = q.site_proxy(e).unwrap();
+                    assert_eq!(p.body, Some(body));
+                    assert_eq!(p.flags.contains(Flags::BODY_DISABLED), disabled);
+                }
+            })
+            .unwrap()
+        })
+        .unwrap();
+    };
+    app.update();
+    check_flags(app.world_mut(), false);
+    for disabled in [true, false] {
+        let w = app.world_mut();
+        let time = w.resource::<Time<Physics>>().elapsed();
+        if disabled {
+            w.entity_mut(body).insert(RigidBodyDisabled);
+        } else {
+            w.entity_mut(body).remove::<RigidBodyDisabled>();
+        }
+        w.flush();
+        assert!(read(w, a).is_err());
+        app.update();
+        let w = app.world_mut();
+        assert_eq!(Site::error(w), Some(SiteError::Publication(a)));
+        assert_eq!(w.resource::<Time<Physics>>().elapsed(), time);
+        assert!(read(w, a).is_err() && read(w, b).is_err());
+        let refresh = |w: &mut World, e| {
+            let shape = w.get::<Collider>(e).unwrap().clone();
+            w.entity_mut(e).insert(shape);
+            w.flush();
+        };
+        refresh(w, body);
+        refresh(w, children[0]);
+        app.update();
+        let w = app.world_mut();
+        assert_eq!(Site::error(w), Some(SiteError::Publication(a)));
+        assert_eq!(w.resource::<Time<Physics>>().elapsed(), time);
+        assert!(read(w, a).is_err() && read(w, b).is_err());
+        refresh(w, children[1]);
+        assert!(read(w, a).is_err());
+        app.update();
+        let w = app.world_mut();
+        assert_eq!(Site::error(w), None);
+        assert!(w.resource::<Time<Physics>>().elapsed() > time);
+        assert_eq!(read(w, b), Ok(Some(peer)));
+        check_flags(w, disabled);
+    }
+}
+
+#[test]
+fn retained_body_binding() {
+    let mut app = start(true);
+    let w = app.world_mut();
+    let a = open(w);
+    let b = open(w);
+    let body = spawn(w, Some(a), RigidBody::Static);
+    let disabled = spawn(w, Some(a), (RigidBody::Static, Disabled));
+    app.update();
+    let w = app.world_mut();
+    let time = w.resource::<Time<Physics>>().elapsed();
+    w.entity_mut(body).insert(b);
+    w.entity_mut(disabled).insert(b);
+    w.flush();
+    assert_eq!(a.close(w), Err(SiteError::Occupied));
+    let child = spawn(w, None, (OwnedBy(body), ChildOf(body), ball()));
+    assert_eq!(w.get::<Key>(child), Some(&Key::PLACEHOLDER));
+    app.update();
+    let w = app.world_mut();
+    assert_eq!(Site::error(w), Some(SiteError::Binding(body)));
+    assert_eq!(w.resource::<Time<Physics>>().elapsed(), time);
+    w.entity_mut(body).insert(a);
+    w.entity_mut(disabled).insert(a);
+    w.entity_mut(child).insert(ball());
+    w.flush();
+    app.update();
+    let w = app.world_mut();
+    assert_eq!(Site::error(w), None);
+    assert_eq!(read(w, a), Ok(Some(child)));
+    assert_eq!(read(w, b), Ok(None));
+    w.despawn(body);
+    w.flush();
+    w.entity_mut(disabled).remove::<Site>();
+    assert_eq!(a.close(w), Err(SiteError::Occupied));
+    w.entity_mut(disabled).remove::<RigidBody>();
+    w.flush();
+    a.close(w).unwrap();
 }

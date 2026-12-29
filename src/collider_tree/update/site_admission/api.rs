@@ -126,7 +126,6 @@ impl Site {
             .ok_or(SiteError::Stale)?;
         let graph = world.resource::<ContactGraph>();
         if sites.live.values().any(|a| a.site == self)
-            || sites.bodies.values().any(|s| *s == self)
             || sites.spaces[i]
                 .trees
                 .iter_trees()
@@ -147,13 +146,17 @@ impl Site {
                 .any(|j| {
                     [j.body1, j.body2]
                         .iter()
-                        .any(|e| !sites.bodies.contains_key(e))
+                        .any(|e| world.get::<BodySite>(*e).and_then(|b| b.0).is_none())
                 })
             || world
                 .resource::<crate::dynamics::solver::solver_body::SolverBodies>()
                 .entities()
                 .iter()
-                .any(|e| !sites.bodies.contains_key(e))
+                .any(|e| world.get::<BodySite>(*e).and_then(|b| b.0).is_none())
+            || world
+                .query_filtered::<&BodySite, Allow<Disabled>>()
+                .iter(world)
+                .any(|body| body.0 == Some(self))
             || world
                 .query_filtered::<&SiteCastStatus, Allow<Disabled>>()
                 .iter(world)
@@ -176,6 +179,17 @@ impl Site {
     /// Restore the original binding and retry the refused native edit. For
     /// an unadmitted collider insert ColliderDisabled, flush, then remove it.
     /// Only the next successful refit reopens reads.
+    ///
+    /// For stale proxy metadata, reinsert the current Collider on **each**
+    /// affected enabled collider and flush before Prepare. In particular,
+    /// after adding or removing RigidBodyDisabled, refresh the body's own
+    /// collider and every attached child listed in RigidBodyColliders.
+    /// Native marker observers can still see the previous flag. A mismatch
+    /// holds the shared step with [SiteError::Publication] until repaired.
+    /// Use the same refresh after changing CollisionEventsEnabled or
+    /// ActiveCollisionHooks, removing CollisionLayers, or editing layers
+    /// through a mutable reference. The example on [PhysicsPlugins::with_sites]
+    /// shows the host operation for a single collider.
     pub fn error(world: &World) -> Option<SiteError> {
         world
             .get_resource::<Sites>()
@@ -227,16 +241,26 @@ impl PhysicsPlugins {
     /// fn install(app: &mut App) {
     ///     app.add_plugins(PhysicsPlugins::default().with_sites());
     ///     app.add_systems(FixedPostUpdate, inspect.after(PhysicsSystems::Writeback));
-    ///     app.add_systems(Startup, |world: &mut World| {
-    ///         let root = world.spawn_empty().id();
-    ///         let site = Site::open(world, root).unwrap();
-    ///         world.spawn((site, RigidBody::Static));
+    ///     app.add_systems(Startup, |mut commands: Commands| {
+    ///         commands.queue(|world: &mut World| {
+    ///             let root = world.spawn_empty().id();
+    ///             let site = Site::open(world, root).unwrap();
+    ///             world.spawn((site, RigidBody::Static, Collider::default()));
+    ///         });
     ///     });
+    /// }
+    /// fn republish(world: &mut World, entity: Entity) {
+    ///     let shape = world.get::<Collider>(entity).unwrap().clone();
+    ///     world.entity_mut(entity).insert(shape);
+    ///     world.flush();
     /// }
     /// fn inspect(mut query: SpatialQuery, bodies: Query<(Entity, &Site)>) {
     ///     for (entity, &site) in &bodies {
-    ///         let _present = query.at_site(site, |q| q.site_proxy(entity).is_some());
-    ///         // Ok(false) is a local miss. Err means service was unavailable.
+    ///         match query.at_site(site, |q| q.site_proxy(entity).is_some()) {
+    ///             Ok(true) => println!("local proxy found"),
+    ///             Ok(false) => println!("local miss"),
+    ///             Err(reason) => println!("read refused: {reason:?}"),
+    ///         }
     ///     }
     /// }
     /// ```
@@ -356,8 +380,8 @@ fn invalidate(entity: Entity, sites: &mut Sites, bindings: &Bindings, has_collid
         .get(&entity)
         .map(|a| a.site)
         .or_else(|| sites.owners.get(&entity).map(|a| a.0))
-        .or_else(|| sites.bodies.get(&entity).copied());
-    let current = bindings.get(entity).ok().and_then(|(tag, owner, _, _)| {
+        .or_else(|| bindings.get(entity).ok()?.4?.0);
+    let current = bindings.get(entity).ok().and_then(|(tag, owner, _, _, _)| {
         tag.copied()
             .or_else(|| bindings.get(owner?.0).ok()?.0.copied())
     });
@@ -376,7 +400,8 @@ fn invalidate(entity: Entity, sites: &mut Sites, bindings: &Bindings, has_collid
 type Shapes<'w, 's> = Query<'w, 's, (), (With<Collider>, Allow<Disabled>)>;
 
 pub(super) fn register(app: &mut App) {
-    app.register_required_components::<RayCaster, SiteCastStatus>()
+    app.register_required_components::<RigidBody, BodySite>()
+        .register_required_components::<RayCaster, SiteCastStatus>()
         .register_required_components::<ShapeCaster, SiteCastStatus>()
         .add_observer(
             |e: On<Insert<Changes>>,
@@ -395,13 +420,17 @@ pub(super) fn register(app: &mut App) {
             },
         )
         .add_observer(
-            |e: On<Insert<(RigidBody, Site)>>, bindings: Bindings, mut sites: ResMut<Sites>| {
-                if let Ok((Some(site), None, _, true)) = bindings.get(e.entity)
+            |e: On<Insert<(RigidBody, Site)>>,
+             mut bodies: Query<
+                (&Site, &mut BodySite),
+                (With<RigidBody>, Without<OwnedBy>, Allow<Disabled>),
+            >,
+             mut sites: ResMut<Sites>| {
+                if let Ok((site, mut retained)) = bodies.get_mut(e.entity)
                     && sites.owns(*site)
+                    && *retained.0.get_or_insert(*site) != *site
                 {
-                    if *sites.bodies.entry(e.entity).or_insert(*site) != *site {
-                        sites.refuse(e.entity);
-                    }
+                    sites.refuse(e.entity);
                 }
             },
         )
@@ -419,9 +448,24 @@ pub(super) fn register(app: &mut App) {
                 }
             },
         )
-        .add_observer(|e: On<Remove<RigidBody>>, mut sites: ResMut<Sites>| {
-            sites.bodies.remove(&e.entity);
-        })
+        .add_observer(
+            |e: On<Remove<RigidBody>>, mut bodies: Query<&mut BodySite, Allow<Disabled>>| {
+                if let Ok(mut retained) = bodies.get_mut(e.entity) {
+                    retained.0 = None;
+                }
+            },
+        )
+        // A successful step may have advanced LastPhysicsTick while this
+        // collider was withdrawn. Recompute shape, margin and pose together
+        // in the first native pre-collection pass, even after an in-place edit.
+        .add_observer(
+            |e: On<Remove<(Disabled, ColliderDisabled)>>,
+             mut shapes: Query<&mut Collider, Allow<Disabled>>| {
+                if let Ok(mut shape) = shapes.get_mut(e.entity) {
+                    shape.set_changed();
+                }
+            },
+        )
         .add_systems(
             FixedPostUpdate,
             (

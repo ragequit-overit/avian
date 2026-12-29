@@ -51,10 +51,10 @@ pub(crate) struct Sites {
     error: Option<SiteError>,
     // Index of retained admissions by owner. No reverse scan on insertion or casting.
     owners: HashMap<Entity, (Site, usize)>,
-    // Retain the original binding even for colliderless joint endpoints.
-    bodies: HashMap<Entity, Site>,
     #[cfg(test)]
     limit: Option<usize>,
+    #[cfg(test)]
+    sibling_visits: usize,
     awaiting_refit: bool,
     spaces: [Space; 2],
     generation: u64,
@@ -67,6 +67,11 @@ pub(crate) struct Sites {
     refusals: Vec<Entity>,
 }
 
+// The lifetime of a body binding follows its ECS entity, including disabled
+// and colliderless bodies. Refused entities cannot grow a routing table.
+#[derive(Component, Default)]
+pub(crate) struct BodySite(Option<Site>);
+
 type Bindings<'w, 's> = Query<
     'w,
     's,
@@ -75,6 +80,7 @@ type Bindings<'w, 's> = Query<
         Option<&'static OwnedBy>,
         Option<&'static ColliderOf>,
         Has<RigidBody>,
+        Option<&'static BodySite>,
     ),
     Allow<Disabled>,
 >;
@@ -85,16 +91,16 @@ fn resolve(
     key: Key,
     membership: Membership<'_>,
 ) -> Option<Admission> {
-    let (site, owner, attachment, is_body) = bindings.get(collider).ok()?;
+    let (site, owner, attachment, is_body, retained) = bindings.get(collider).ok()?;
     let is_body = is_body && membership.retains::<RigidBody>(collider);
     let attachment = membership.surviving(collider, attachment);
-    let (site, owner) = match (
+    let (site, owner, retained) = match (
         membership.surviving(collider, site),
         membership.surviving(collider, owner),
     ) {
-        (Some(site), None) => (*site, collider),
+        (Some(site), None) => (*site, collider, retained),
         (None, Some(&OwnedBy(owner))) if !is_body => {
-            let (site, indirect, _, is_owner_body) = bindings.get(owner).ok()?;
+            let (site, indirect, _, is_owner_body, retained) = bindings.get(owner).ok()?;
             let (Some(site), None) = (
                 membership.surviving(owner, site),
                 membership.surviving(owner, indirect),
@@ -107,11 +113,14 @@ fn resolve(
             if !is_owner_body && key == Key::PLACEHOLDER {
                 return None;
             }
-            (*site, owner)
+            (*site, owner, retained)
         }
         _ => return None,
     };
-    if !bindings.contains(site.root) || attachment.is_some_and(|a| a.body != owner) {
+    if retained.and_then(|b| b.0).is_some_and(|id| id != site)
+        || !bindings.contains(site.root)
+        || attachment.is_some_and(|a| a.body != owner)
+    {
         return None;
     }
     Some(Admission {
@@ -128,10 +137,6 @@ impl Sites {
         self.owners
             .get(&request.owner)
             .is_none_or(|(site, _)| *site == request.site)
-            && self
-                .bodies
-                .get(&request.owner)
-                .is_none_or(|site| *site == request.site)
     }
 
     fn limit(&self) -> usize {
@@ -290,26 +295,37 @@ impl Storage for Sites {
     fn validate_insertion(
         trees: &mut SystemParamItem<Self::Trees>,
         collider: Entity,
+        inserts_shape: impl FnOnce() -> bool,
         key_for: impl Fn(Entity) -> Option<Key>,
     ) -> bool {
-        let Ok((_, _, Some(attachment), _)) = trees.1.get(collider) else {
+        let Ok((_, _, Some(attachment), _, _)) = trees.1.get(collider) else {
             return true;
         };
         let body = attachment.body;
-        // A new child cannot migrate an existing sibling. A body type
-        // replacement still validates its entire native list before writing.
-        if body != collider
-            && trees
-                .0
-                .live
-                .get(&collider)
-                .is_none_or(|a| a.key.is_standalone())
-        {
-            return true;
-        }
-        let Ok((colliders, _)) = trees.2.get_inner(body) else {
+        let Ok((colliders, rb)) = trees.2.get_inner(body) else {
             return true;
         };
+        let existing = trees.0.live.get(&collider);
+        if body != collider && existing.is_none_or(|a| a.key.is_standalone()) {
+            return true;
+        }
+        if let Some(a) = existing
+            && a.owner == body
+            && !a.key.is_standalone()
+        {
+            // A duplicate attachment cannot migrate a current child. The
+            // per-child publish still checks its binding and native slot.
+            if a.key.tree_type() == Kind::from_body(Some(*rb)) {
+                return true;
+            }
+            // After a refused body migration the hierarchy still queues a
+            // ColliderOf refresh for every descendant. These must neither
+            // repeat the whole list walk nor retry one child in isolation.
+            // Explicit shape edits can precede the body observer or retry it.
+            if !inserts_shape() {
+                return false;
+            }
+        }
         Self::validate_body(trees, body, colliders, Membership::Current, key_for)
     }
 
@@ -326,7 +342,7 @@ impl Storage for Sites {
                     body.is_none_or(|body| {
                         body == a.owner
                             && membership.retains::<RigidBody>(body)
-                            && matches!(bindings.get(body), Ok((_, _, _, true)))
+                            && matches!(bindings.get(body), Ok((_, _, _, true, _)))
                     }) && sites.owner_agrees(a)
                 }),
             Change::Withdraw => sites.live.get(&collider).copied().filter(|a| a.key == key),
@@ -366,6 +382,10 @@ impl Storage for Sites {
             .map(|(_, rb)| Kind::from_body(Some(*rb)));
         let mut required = 0;
         for collider in colliders.iter() {
+            #[cfg(test)]
+            {
+                trees.0.sibling_visits += 1;
+            }
             if !membership.edits_existing::<Collider>(collider) {
                 continue;
             }
