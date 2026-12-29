@@ -993,15 +993,53 @@ struct CheckCounts {
     local: [[usize; 3]; 2],
 }
 
-fn take_checks(c: &routing::Checks) -> CheckCounts {
+fn sample_checks(
+    c: &routing::Checks,
+    read: impl Fn(&core::sync::atomic::AtomicUsize) -> usize,
+) -> CheckCounts {
     CheckCounts {
-        complete: c.complete.swap(0, Ordering::Relaxed),
-        participants: c.participants.swap(0, Ordering::Relaxed),
+        complete: read(&c.complete),
+        participants: read(&c.participants),
         local: c
             .spaces
             .each_ref()
-            .map(|s| [&s.bindings, &s.slots, &s.leaves].map(|n| n.swap(0, Ordering::Relaxed))),
+            .map(|s| [&s.bindings, &s.slots, &s.leaves].map(&read)),
     }
+}
+
+fn take_checks(c: &routing::Checks) -> CheckCounts {
+    sample_checks(c, |n| n.swap(0, Ordering::Relaxed))
+}
+
+#[test]
+fn site_sweep_read_only_condition() {
+    let (mut app, [a, b]) = combined(true);
+    app.init_resource::<routing::Checks>();
+    let target = wall(app.world_mut(), a, 0., 1.);
+    let body = mover(app.world_mut(), a, -0.125);
+    let peer = wall(app.world_mut(), b, 2., 1.);
+    app.update();
+    let w = app.world_mut();
+    // Exercise the retained-pair check as well as the automatic sweep preflight.
+    assert!(w.resource::<ContactGraph>().contains(body, target));
+    let snapshot = |w: &World| sample_checks(w.resource(), |n| n.load(Ordering::Relaxed));
+    let before = snapshot(w);
+    assert_ne!(before, CheckCounts::default());
+    assert!(w.run_system_once(routing::may_advance).unwrap());
+    let accepted = snapshot(w);
+    w.entity_mut(peer).insert(a);
+    let retagged = snapshot(w);
+    assert!(!w.run_system_once(routing::may_advance).unwrap());
+    let refused = snapshot(w);
+    eprintln!(
+        "condition before {before:?}, accepted {accepted:?}, retagged {retagged:?}, refused {refused:?}"
+    );
+    assert_eq!(accepted, before);
+    assert_eq!(refused, retagged);
+}
+
+fn sample_step(checks: Res<routing::Checks>, mut step: ResMut<CheckCounts>) {
+    *step = take_checks(&checks);
 }
 
 #[test]
@@ -1011,10 +1049,7 @@ fn site_sweep_request_access() {
         .init_resource::<CheckCounts>()
         .add_systems(
             PhysicsSchedule,
-            (|checks: Res<routing::Checks>, mut step: ResMut<CheckCounts>| {
-                *step = take_checks(&checks)
-            })
-                .in_set(PhysicsStepSystems::Last),
+            sample_step.in_set(PhysicsStepSystems::Last),
         );
     let target = wall(app.world_mut(), a, 2., 2.);
     let eye = caster(app.world_mut(), a);
@@ -1059,13 +1094,16 @@ fn site_sweep_request_access() {
         eprintln!(
             "peer {peer}, step {step:?}, scheduled {scheduled:?} {scheduled_visits:?}, direct {scoped:?} {scoped_visits:?}, stale {denied:?}"
         );
-        assert!(step.complete >= 2);
-        assert_eq!(step.local[1][2] > 0, peer);
+        // Only the scheduled CCD check contributes a complete validation.
+        let participants = 1 + usize::from(peer);
+        assert_eq!(step.complete, 1);
+        assert_eq!(step.participants, participants);
+        assert_eq!(step.local[0][2], 1);
+        assert_eq!(step.local[1][2], usize::from(peer));
         assert_eq!(scheduled_visits, [8, 0]);
         assert_eq!(scoped_visits, [4, 0]);
         assert_eq!(visits(w), [0, 0]);
         // Only ECS participant coverage scales with the peer population.
-        let participants = 1 + usize::from(peer);
         assert_eq!(
             scheduled,
             CheckCounts {

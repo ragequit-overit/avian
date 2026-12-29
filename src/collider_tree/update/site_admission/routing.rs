@@ -337,10 +337,13 @@ pub(super) fn close_spatial_reads(mut sites: ResMut<Sites>) {
 // pair belongs to a space that cannot be serviced. Unpaired spaces may
 // still be withheld locally by the update and collection systems.
 pub(super) fn may_advance(
-    reads: Reads,
+    mut reads: Reads,
     graph: Res<ContactGraph>,
     settings: Option<Res<ColliderTreeOptimization>>,
 ) -> bool {
+    // Run conditions must stay read-only even with validation probes installed.
+    // Drop only this invocation's handle before either validation path.
+    reads.authority.checks = None;
     if reads.maintenance.is_some() {
         maintenance::check_settings(&settings.unwrap());
         if !reads.complete() {
