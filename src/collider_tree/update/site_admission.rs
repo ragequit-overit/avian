@@ -53,9 +53,16 @@ type Bindings<'w, 's> = Query<
     Allow<Disabled>,
 >;
 
-fn resolve(bindings: &Bindings, collider: Entity, key: Key) -> Option<Admission> {
+fn resolve(
+    bindings: &Bindings,
+    collider: Entity,
+    key: Key,
+    membership: Membership<'_>,
+) -> Option<Admission> {
     let (site, owner, attachment, is_body) = bindings.get(collider).ok()?;
-    let (site, owner) = match (site, owner) {
+    let is_body = is_body && membership.retains::<RigidBody>();
+    let attachment = membership.surviving(attachment);
+    let (site, owner) = match (membership.surviving(site), membership.surviving(owner)) {
         (Some(site), None) => (*site, collider),
         (None, Some(&OwnedBy(owner))) if !is_body => {
             let (Some(site), None, _, is_owner_body) = bindings.get(owner).ok()? else {
@@ -175,17 +182,18 @@ impl Storage for Sites {
         _: &'a mut SystemParamItem<Self::Moves>,
         collider: Entity,
         key: Key,
-        replacement: Change,
+        replacement: Change<'_>,
     ) -> Option<Writer<'a, impl FnMut(Key, &ColliderTrees, &MovedProxies)>> {
         let request = match replacement {
-            Change::Publish(body) => resolve(bindings, collider, key).filter(|a| {
-                body.is_none_or(|body| {
-                    body == a.owner && matches!(bindings.get(body), Ok((_, _, _, true)))
-                }) && !sites
-                    .live
-                    .values()
-                    .any(|old| old.owner == a.owner && old.site != a.site)
-            }),
+            Change::Publish(body, membership) => resolve(bindings, collider, key, membership)
+                .filter(|a| {
+                    body.is_none_or(|body| {
+                        body == a.owner && matches!(bindings.get(body), Ok((_, _, _, true)))
+                    }) && !sites
+                        .live
+                        .values()
+                        .any(|old| old.owner == a.owner && old.site != a.site)
+                }),
             Change::Withdraw => sites.live.get(&collider).copied().filter(|a| a.key == key),
         };
         sites.writer(collider, request)
@@ -204,7 +212,15 @@ impl Storage for Sites {
             }
             // Selection performs all admission and slot checks. Dropping
             // this writer without publishing leaves both indexes untouched.
-            if Self::select(trees, &mut (), collider, key, Change::Publish(Some(body))).is_none() {
+            if Self::select(
+                trees,
+                &mut (),
+                collider,
+                key,
+                Change::Publish(Some(body), Membership::Current),
+            )
+            .is_none()
+            {
                 trees.0.refusals.push(body);
                 return false;
             }
@@ -220,7 +236,10 @@ impl Storage for Sites {
         if key == Key::PLACEHOLDER {
             return None;
         }
-        let (i, _) = sites.validate(collider, resolve(bindings, collider, key))?;
+        let (i, _) = sites.validate(
+            collider,
+            resolve(bindings, collider, key, Membership::Current),
+        )?;
         sites.metadata_writes += 1;
         sites.spaces[i].trees.get_proxy_mut(key)
     }
@@ -242,7 +261,7 @@ fn setup() -> (App, [Site; 2]) {
         |event: On<Insert<(Site, OwnedBy)>>, bindings: Bindings, mut sites: ResMut<Sites>| {
             if sites.live.values().any(|a| {
                 (a.collider == event.entity || a.owner == event.entity)
-                    && resolve(&bindings, a.collider, a.key) != Some(*a)
+                    && resolve(&bindings, a.collider, a.key, Membership::Current) != Some(*a)
             }) {
                 sites.refusals.push(event.entity);
             }
@@ -964,4 +983,240 @@ fn body_retry(edit: BodyEdit) {
             Flags::empty()
         );
     }
+}
+
+// Observe the synchronous writes inside one World::flush, including those of
+// the ordinary plugin, without adding a resource or changing observer order.
+type Publication = (Key, Entity, Option<Entity>, Flags, CollisionLayers);
+thread_local! {
+    static TRACE: RefCell<Option<Vec<Publication>>> = const { RefCell::new(None) };
+}
+
+pub(super) fn trace_write(key: Key, trees: &ColliderTrees) {
+    TRACE.with_borrow_mut(|trace| {
+        if let Some(trace) = trace {
+            let proxy = trees
+                .get_proxy(key)
+                .expect("unexpected withdrawal during reenable");
+            trace.push((key, proxy.collider, proxy.body, proxy.flags, proxy.layers));
+        }
+    });
+}
+
+fn flush_publication(
+    world: &mut World,
+    site: Option<Site>,
+    e: Entity,
+    body: Option<Entity>,
+    flags: Flags,
+    layers: CollisionLayers,
+) {
+    TRACE.set(Some(Vec::new()));
+    world.flush();
+    let key = key(world, e);
+    let writes = TRACE.take().unwrap();
+    assert_eq!(writes, [(key, e, body, flags, layers)]);
+    assert_ne!(key, Key::PLACEHOLDER);
+    let kind = if body.is_some() {
+        Kind::Dynamic
+    } else {
+        Kind::Standalone
+    };
+    assert_eq!(key.tree_type(), kind);
+    let proxy = if let Some(site) = site {
+        check(world, site, e, kind, body)
+    } else {
+        let trees = world.resource::<ColliderTrees>();
+        assert_eq!(
+            trees.iter_trees().map(|t| t.proxies.len()).sum::<usize>(),
+            1
+        );
+        assert_eq!(world.resource::<MovedProxies>().proxies(), &[key]);
+        assert_eq!(&*trees.tree_for_type(kind).moved_proxies, &[key.id()]);
+        trees.get_proxy(key).unwrap()
+    };
+    assert_eq!(
+        (proxy.collider, proxy.body, proxy.flags, proxy.layers),
+        (e, body, flags, layers)
+    );
+}
+
+fn disable<M: Component + Default>(world: &mut World, e: Entity) {
+    world.commands().entity(e).insert(M::default());
+    world.flush();
+    assert_eq!(key(world, e), Key::PLACEHOLDER);
+}
+
+#[test]
+fn site_admission_reenable_requires_surviving_binding() {
+    fn exercise<M: Component + Default>() {
+        for dependent in [false, true] {
+            let (mut app, [a, b]) = setup();
+            let world = app.world_mut();
+            let owner = spawn(world, (a, RigidBody::Dynamic));
+            let e = if dependent {
+                spawn(world, (OwnedBy(owner), shape()))
+            } else {
+                spawn(world, (a, shape()))
+            };
+            let peer = spawn(world, (b, shape()));
+            let original = key(world, e);
+            assert_eq!(original, key(world, peer));
+            disable::<M>(world, e);
+            refused(world, |w| {
+                if dependent {
+                    w.commands().entity(e).remove::<(M, OwnedBy)>();
+                } else {
+                    w.commands().entity(e).remove::<(M, Site)>();
+                }
+                e
+            });
+            assert_eq!(key(world, e), Key::PLACEHOLDER);
+            assert!(world.get::<Site>(e).is_none() && world.get::<OwnedBy>(e).is_none());
+            check(world, b, peer, Kind::Standalone, None);
+            if dependent {
+                world.commands().entity(e).insert((OwnedBy(owner), shape()));
+            } else {
+                world.commands().entity(e).insert((a, shape()));
+            }
+            flush_publication(
+                world,
+                Some(a),
+                e,
+                None,
+                Flags::empty(),
+                CollisionLayers::default(),
+            );
+            assert_eq!(key(world, e), original);
+            check(world, b, peer, Kind::Standalone, None);
+        }
+    }
+    exercise::<ColliderDisabled>();
+    exercise::<Disabled>();
+}
+
+#[test]
+fn site_admission_reenable_uses_surviving_flags_and_layers() {
+    fn exercise<M: Component + Default>() {
+        for ordinary in [true, false] {
+            let (mut app, site) = parity_app(ordinary);
+            let world = app.world_mut();
+            let layers = CollisionLayers::from_bits(2, 4);
+            let bundle = (
+                shape(),
+                Sensor,
+                layers,
+                CollisionEventsEnabled,
+                ActiveCollisionHooks::all(),
+            );
+            let e = match site {
+                Some(a) => spawn(world, (a, bundle)),
+                None => spawn(world, bundle),
+            };
+            disable::<M>(world, e);
+            world.commands().entity(e).remove::<(M, Sensor)>();
+            flush_publication(
+                world,
+                site,
+                e,
+                None,
+                Flags::CONTACT_EVENTS | Flags::CUSTOM_FILTER | Flags::MODIFY_CONTACTS,
+                layers,
+            );
+            world.entity_mut(e).insert(Sensor);
+            disable::<M>(world, e);
+            world.commands().entity(e).remove::<(
+                M,
+                CollisionLayers,
+                CollisionEventsEnabled,
+                ActiveCollisionHooks,
+            )>();
+            flush_publication(
+                world,
+                site,
+                e,
+                None,
+                Flags::SENSOR,
+                CollisionLayers::default(),
+            );
+        }
+    }
+    exercise::<ColliderDisabled>();
+    exercise::<Disabled>();
+}
+
+#[test]
+fn site_admission_reenable_drops_removed_attachment() {
+    fn exercise<M: Component + Default>() {
+        for ordinary in [true, false] {
+            let (mut app, site) = parity_app(ordinary);
+            let world = app.world_mut();
+            let body = match site {
+                Some(a) => spawn(world, (a, RigidBody::Dynamic, RigidBodyDisabled)),
+                None => spawn(world, (RigidBody::Dynamic, RigidBodyDisabled)),
+            };
+            let bundle = (shape(), ColliderOf { body }, Sensor);
+            let child = match site {
+                Some(_) => spawn(world, (OwnedBy(body), bundle)),
+                None => spawn(world, bundle),
+            };
+            assert!(key(world, child).is_dynamic());
+            disable::<M>(world, child);
+            world.commands().entity(child).remove::<(M, ColliderOf)>();
+            flush_publication(
+                world,
+                site,
+                child,
+                None,
+                Flags::SENSOR,
+                CollisionLayers::default(),
+            );
+            assert!(world.get::<ColliderOf>(child).is_none());
+            if site.is_some() {
+                assert_eq!(world.resource::<Sites>().live[&child].owner, body);
+            }
+        }
+    }
+    exercise::<ColliderDisabled>();
+    exercise::<Disabled>();
+}
+
+#[test]
+fn site_admission_reenable_self_body_flags() {
+    fn exercise<M: Component + Default>() {
+        for ordinary in [true, false] {
+            let (mut app, site) = parity_app(ordinary);
+            let world = app.world_mut();
+            let bundle = (shape(), RigidBody::Dynamic, RigidBodyDisabled);
+            let e = match site {
+                Some(a) => spawn(world, (a, bundle)),
+                None => spawn(world, bundle),
+            };
+            disable::<M>(world, e);
+            world.commands().entity(e).remove::<M>();
+            flush_publication(
+                world,
+                site,
+                e,
+                Some(e),
+                Flags::BODY_DISABLED,
+                CollisionLayers::default(),
+            );
+            disable::<M>(world, e);
+            world
+                .commands()
+                .entity(e)
+                .remove::<(M, RigidBodyDisabled)>();
+            flush_publication(
+                world,
+                site,
+                e,
+                Some(e),
+                Flags::empty(),
+                CollisionLayers::default(),
+            );
+        }
+    }
+    exercise::<ColliderDisabled>();
+    exercise::<Disabled>();
 }

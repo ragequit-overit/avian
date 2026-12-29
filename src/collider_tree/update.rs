@@ -16,8 +16,9 @@ use crate::{
 };
 use bevy::{
     ecs::{
+        archetype::Archetype,
         change_detection::Tick,
-        component::ComponentIdFor,
+        component::Components,
         entity_disabling::Disabled,
         query::QueryFilter,
         system::{StaticSystemParam, SystemChangeTick, SystemParam, SystemParamItem},
@@ -89,7 +90,7 @@ trait Storage: 'static {
         moves: &'a mut SystemParamItem<Self::Moves>,
         collider: Entity,
         key: ColliderTreeProxyKey,
-        replacement: Change,
+        replacement: Change<'_>,
     ) -> Option<Writer<'a, impl FnMut(ColliderTreeProxyKey, &ColliderTrees, &MovedProxies)>>;
 
     fn publish(
@@ -99,13 +100,14 @@ trait Storage: 'static {
         kind: ColliderTreeType,
         aabb: &EnlargedAabb,
         proxy: ColliderTreeProxy,
+        membership: Membership<'_>,
     ) {
         if let Some(writer) = Self::select(
             trees,
             moves,
             proxy.collider,
             *key,
-            Change::Publish(proxy.body),
+            Change::Publish(proxy.body, membership),
         ) {
             writer.publish(key, kind, Aabb::from(aabb.get()), proxy);
         }
@@ -131,10 +133,33 @@ trait Storage: 'static {
     ) -> Option<&'a mut ColliderTreeProxy>;
 }
 
-enum Change {
+// Remove observers can still read every component of the old bundle.
+// Use the same membership check for both the proxy and its authorization.
+#[derive(Clone, Copy)]
+enum Membership<'a> {
+    Current,
+    AfterRemoval(&'a Archetype, &'a Components),
+}
+
+impl Membership<'_> {
+    fn retains<T: Component>(self) -> bool {
+        match self {
+            Self::Current => true,
+            Self::AfterRemoval(next, components) => components
+                .valid_component_id::<T>()
+                .is_some_and(|id| next.contains(id)),
+        }
+    }
+
+    fn surviving<T: Component>(self, value: Option<&T>) -> Option<&T> {
+        value.filter(|_| self.retains::<T>())
+    }
+}
+
+enum Change<'a> {
     // Only the multi-site selector needs to verify the proposed attachment.
     #[cfg_attr(not(all(test, feature = "default-collider")), allow(dead_code))]
-    Publish(Option<Entity>),
+    Publish(Option<Entity>, Membership<'a>),
     Withdraw,
 }
 
@@ -150,7 +175,7 @@ impl Storage for Ordinary {
         moves: &'a mut SystemParamItem<Self::Moves>,
         _: Entity,
         _: ColliderTreeProxyKey,
-        _: Change,
+        _: Change<'_>,
     ) -> Option<Writer<'a, impl FnMut(ColliderTreeProxyKey, &ColliderTrees, &MovedProxies)>> {
         Some(Writer {
             trees,
@@ -176,6 +201,12 @@ struct Writer<'a, F> {
 }
 
 impl<F: FnMut(ColliderTreeProxyKey, &ColliderTrees, &MovedProxies)> Writer<'_, F> {
+    fn record(&mut self, key: ColliderTreeProxyKey) {
+        (self.record)(key, self.trees, self.moves);
+        #[cfg(all(test, feature = "default-collider"))]
+        site_admission::trace_write(key, self.trees);
+    }
+
     fn withdraw(&mut self, collider: Entity, key: &mut ColliderTreeProxyKey) -> bool {
         let tree = self.trees.tree_for_type_mut(key.tree_type());
         if tree
@@ -187,7 +218,7 @@ impl<F: FnMut(ColliderTreeProxyKey, &ColliderTrees, &MovedProxies)> Writer<'_, F
         tree.remove_proxy(key.id());
         self.moves.remove(key);
         *key = ColliderTreeProxyKey::PLACEHOLDER;
-        (self.record)(*key, self.trees, self.moves);
+        self.record(*key);
         true
     }
 
@@ -211,7 +242,7 @@ impl<F: FnMut(ColliderTreeProxyKey, &ColliderTrees, &MovedProxies)> Writer<'_, F
                 tree.resize_proxy_aabb(key.id(), aabb);
                 self.moves.insert(*key);
                 tree.moved_proxies.push(key.id());
-                (self.record)(*key, self.trees, self.moves);
+                self.record(*key);
                 return;
             }
             if !self.withdraw(proxy.collider, &mut key) {
@@ -221,7 +252,7 @@ impl<F: FnMut(ColliderTreeProxyKey, &ColliderTrees, &MovedProxies)> Writer<'_, F
         let id = self.trees.tree_for_type_mut(kind).add_proxy(aabb, proxy);
         *key = ColliderTreeProxyKey::new(id, kind);
         self.moves.insert(*key);
-        (self.record)(*key, self.trees, self.moves);
+        self.record(*key);
     }
 }
 
@@ -293,7 +324,7 @@ impl<C: AnyCollider> ColliderTreeUpdatePlugin<C> {
         app.add_observer(
             |event: On<Insert<(C, ColliderOf)>>,
              mut insertion: TreeInsertion<S, (With<C>, Without<ColliderDisabled>)>| {
-                insertion.add(event.entity);
+                insertion.add(event.entity, Membership::Current);
             },
         );
 
@@ -352,6 +383,7 @@ impl<C: AnyCollider> ColliderTreeUpdatePlugin<C> {
                     ColliderTreeType::Standalone,
                     enlarged_aabb,
                     proxy,
+                    Membership::Current,
                 );
             },
         );
@@ -361,16 +393,19 @@ impl<C: AnyCollider> ColliderTreeUpdatePlugin<C> {
         // markers, removal of the collider itself, and despawn.
         app.add_observer(
             |event: On<Remove<(Disabled, ColliderDisabled)>>,
-             collider: ComponentIdFor<C>,
-             disabled: ComponentIdFor<Disabled>,
-             collider_disabled: ComponentIdFor<ColliderDisabled>,
+             components: &Components,
              mut insertion: TreeInsertion<S, Allow<Disabled>>| {
-                if let Some(next) = event.trigger().new_archetype
-                    && next.contains(*collider)
-                    && !next.contains(*disabled)
-                    && !next.contains(*collider_disabled)
+                let Some(next) = event.trigger().new_archetype else {
+                    return;
+                };
+                let remaining = Membership::AfterRemoval(next, components);
+                if remaining.retains::<C>()
+                    && !remaining.retains::<Disabled>()
+                    && !remaining.retains::<ColliderDisabled>()
+                    && remaining.retains::<ColliderTreeProxyKey>()
+                    && remaining.retains::<EnlargedAabb>()
                 {
-                    insertion.add(event.entity);
+                    insertion.add(event.entity, remaining);
                 }
             },
         );
@@ -453,6 +488,7 @@ impl<C: AnyCollider> ColliderTreeUpdatePlugin<C> {
                         new_tree_type,
                         enlarged_aabb,
                         proxy,
+                        Membership::Current,
                     );
                 }
             },
@@ -598,7 +634,7 @@ struct TreeInsertion<'w, 's, S: Storage, F: QueryFilter + 'static> {
 }
 
 impl<S: Storage, F: QueryFilter + 'static> TreeInsertion<'_, '_, S, F> {
-    fn add(&mut self, entity: Entity) {
+    fn add(&mut self, entity: Entity, membership: Membership<'_>) {
         let Ok((
             collider_of,
             enlarged_aabb,
@@ -613,6 +649,13 @@ impl<S: Storage, F: QueryFilter + 'static> TreeInsertion<'_, '_, S, F> {
             return;
         };
 
+        // Only a self-attachment shares this entity's removal bundle.
+        let keep_body = membership.retains::<RigidBody>();
+        let is_body = is_body && keep_body;
+        let collider_of = membership
+            .surviving(collider_of)
+            .filter(|c| c.body != entity || keep_body);
+
         // If the collider is on the same entity as a rigid body but does not have `ColliderOf` yet,
         // it is about to be inserted by the `ColliderHierarchyPlugin`. Adding it to the standalone tree
         // here would just be undone, so we wait for the `ColliderOf` insertion instead.
@@ -620,8 +663,9 @@ impl<S: Storage, F: QueryFilter + 'static> TreeInsertion<'_, '_, S, F> {
             return;
         }
 
+        let body = collider_of.map(|c| c.body);
         let (tree_type, is_body_disabled) =
-            if let Some(Ok((rb, disabled))) = collider_of.map(|c| self.body_query.get(c.body)) {
+            if let Some(Ok((rb, disabled))) = body.map(|b| self.body_query.get(b)) {
                 (ColliderTreeType::from_body(Some(*rb)), disabled)
             } else {
                 (ColliderTreeType::Standalone, false)
@@ -629,13 +673,17 @@ impl<S: Storage, F: QueryFilter + 'static> TreeInsertion<'_, '_, S, F> {
 
         let proxy = ColliderTreeProxy {
             collider: entity,
-            body: collider_of.map(|c| c.body),
-            layers: layers.copied().unwrap_or_default(),
+            body,
+            layers: membership.surviving(layers).copied().unwrap_or_default(),
             flags: ColliderTreeProxyFlags::new(
-                is_sensor,
-                is_body_disabled,
-                has_contact_events,
-                active_hooks.copied().unwrap_or_default(),
+                is_sensor && membership.retains::<Sensor>(),
+                is_body_disabled
+                    && (body != Some(entity) || membership.retains::<RigidBodyDisabled>()),
+                has_contact_events && membership.retains::<CollisionEventsEnabled>(),
+                membership
+                    .surviving(active_hooks)
+                    .copied()
+                    .unwrap_or_default(),
             ),
         };
 
@@ -646,6 +694,7 @@ impl<S: Storage, F: QueryFilter + 'static> TreeInsertion<'_, '_, S, F> {
             tree_type,
             enlarged_aabb,
             proxy,
+            membership,
         );
     }
 }
