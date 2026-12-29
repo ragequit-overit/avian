@@ -81,9 +81,16 @@ trait Storage: 'static {
     type Trees: SystemParam + 'static;
     type Moves: SystemParam + 'static;
 
-    // A refused body edit can be retried after an individual collider
-    // has already been republished against the new ECS body type.
-    const MAY_RETRY_BODY_EDIT: bool = false;
+    // Collider inserts, including deferred ColliderOf refreshes, can
+    // publish a body type change before or after its own observer runs.
+    #[inline]
+    fn validate_insertion(
+        _: &mut SystemParamItem<Self::Trees>,
+        _: Entity,
+        _: impl Fn(Entity) -> Option<ColliderTreeProxyKey>,
+    ) -> bool {
+        true
+    }
 
     // A withdrawal (no replacement) can outlive the collider's owner data.
     fn select<'a>(
@@ -146,6 +153,8 @@ enum Membership<'a> {
         old: &'a Archetype,
         next: &'a Archetype,
         components: &'a Components,
+        #[cfg(all(test, feature = "default-collider"))]
+        discarded: &'a [bevy::ecs::component::ComponentId],
     },
 }
 
@@ -160,6 +169,8 @@ impl<'a> Membership<'a> {
             old: trigger.old_archetype?,
             next: trigger.new_archetype?,
             components,
+            #[cfg(all(test, feature = "default-collider"))]
+            discarded: trigger.components,
         })
     }
 
@@ -183,6 +194,7 @@ impl<'a> Membership<'a> {
             old,
             next,
             components,
+            ..
         } = self
         else {
             return false;
@@ -373,7 +385,11 @@ impl<C: AnyCollider> ColliderTreeUpdatePlugin<C> {
         app.add_observer(
             |event: On<Insert<(C, ColliderOf)>>,
              mut insertion: TreeInsertion<S, (With<C>, Without<ColliderDisabled>)>| {
-                insertion.add(event.entity, Membership::Current);
+                if S::validate_insertion(&mut insertion.trees, event.entity, |e| {
+                    insertion.collider_query.get(e).ok().map(|data| *data.2)
+                }) {
+                    insertion.add(event.entity, Membership::Current);
+                }
             },
         );
 
@@ -456,13 +472,11 @@ impl<C: AnyCollider> ColliderTreeUpdatePlugin<C> {
 
                     let new_tree_type = ColliderTreeType::from_body(Some(*new_rb));
 
-                    if new_tree_type == proxy_key.tree_type() {
-                        if S::MAY_RETRY_BODY_EDIT {
-                            continue;
-                        }
-                        break;
-                    }
-                    if *proxy_key == ColliderTreeProxyKey::PLACEHOLDER {
+                    // Case 1 may already have migrated the body's own collider
+                    // in this bundle. Its siblings still need this pass.
+                    if *proxy_key == ColliderTreeProxyKey::PLACEHOLDER
+                        || new_tree_type == proxy_key.tree_type()
+                    {
                         continue;
                     }
                     let proxy = ColliderTreeProxy {

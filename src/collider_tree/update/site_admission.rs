@@ -181,12 +181,30 @@ impl Sites {
 }
 
 impl Storage for Sites {
-    type Trees = (ResMut<'static, Sites>, Bindings<'static, 'static>);
+    type Trees = (
+        ResMut<'static, Sites>,
+        Bindings<'static, 'static>,
+        Query<'static, 'static, &'static RigidBodyColliders, Allow<Disabled>>,
+    );
     type Moves = ();
-    const MAY_RETRY_BODY_EDIT: bool = true;
+
+    fn validate_insertion(
+        trees: &mut SystemParamItem<Self::Trees>,
+        collider: Entity,
+        key_for: impl Fn(Entity) -> Option<Key>,
+    ) -> bool {
+        let Ok((_, _, Some(attachment), _)) = trees.1.get(collider) else {
+            return true;
+        };
+        let body = attachment.body;
+        let Ok(colliders) = trees.2.get_inner(body) else {
+            return true;
+        };
+        Self::validate_body(trees, body, colliders, Membership::Current, key_for)
+    }
 
     fn select<'a>(
-        (sites, bindings): &'a mut SystemParamItem<Self::Trees>,
+        (sites, bindings, _): &'a mut SystemParamItem<Self::Trees>,
         _: &'a mut SystemParamItem<Self::Moves>,
         collider: Entity,
         key: Key,
@@ -216,6 +234,22 @@ impl Storage for Sites {
         membership: Membership<'_>,
         key_for: impl Fn(Entity) -> Option<Key>,
     ) -> bool {
+        // Discard can see a replaced Site in both archetypes, but only its
+        // old value is readable. It cannot authorize the pending flag edit.
+        if let Membership::Transition {
+            entity,
+            components,
+            discarded,
+            ..
+        } = membership
+            && entity == body
+            && components
+                .valid_component_id::<Site>()
+                .is_some_and(|id| discarded.contains(&id))
+        {
+            trees.0.refusals.push(body);
+            return false;
+        }
         for collider in colliders.iter() {
             if !membership.edits_existing::<Collider>(collider) {
                 continue;
@@ -243,7 +277,7 @@ impl Storage for Sites {
     }
 
     fn proxy_mut<'a>(
-        (sites, bindings): &'a mut SystemParamItem<Self::Trees>,
+        (sites, bindings, _): &'a mut SystemParamItem<Self::Trees>,
         collider: Entity,
         key: Key,
         membership: Membership<'_>,
@@ -1389,6 +1423,17 @@ fn site_admission_active_sensor_loses_site() {
 
 #[test]
 fn site_admission_active_body_loses_site() {
+    body_loses_site(None);
+}
+
+#[test]
+fn site_admission_retag_during_flag_discard() {
+    for site_first in [true, false] {
+        body_loses_site(Some(site_first));
+    }
+}
+
+fn body_loses_site(site_first: Option<bool>) {
     let (mut app, [a, b]) = setup();
     let world = app.world_mut();
     let body = spawn(world, (a, RigidBody::Dynamic));
@@ -1405,37 +1450,47 @@ fn site_admission_active_body_loses_site() {
         );
     }
     refused(world, |w| {
-        w.commands()
-            .entity(body)
-            .remove::<(RigidBodyDisabled, Site)>();
+        let mut commands = w.commands();
+        let mut entity = commands.entity(body);
+        match site_first {
+            None => entity.remove::<(RigidBodyDisabled, Site)>(),
+            Some(true) => entity.insert((b, RigidBodyDisabled)),
+            Some(false) => entity.insert((RigidBodyDisabled, b)),
+        };
         body
     });
     assert_eq!(children.map(|e| key(world, e)), keys);
     check(world, b, peer, Kind::Dynamic, Some(peer));
 
-    // With authority restored, Discard still sees the old body marker.
-    world.commands().entity(body).insert((a, RigidBodyDisabled));
-    world.flush();
-    let before = snapshot(world);
-    world.commands().entity(body).remove::<RigidBodyDisabled>();
-    assert!(trace_flush(world).is_empty());
-    let after = snapshot(world);
-    assert_eq!(after.metadata_writes, before.metadata_writes + 2);
-    assert_eq!(after.moves, before.moves);
-    assert_eq!(after.pending, before.pending);
-    for child in children {
+    assert_eq!(key(world, peer), keys[0]);
+    if site_first.is_some() {
+        assert_eq!(world.get::<Site>(body), Some(&b));
+    } else {
+        // With authority restored, Discard still sees the old body marker.
+        world.commands().entity(body).insert((a, RigidBodyDisabled));
+        world.flush();
+        let before = snapshot(world);
+        world.commands().entity(body).remove::<RigidBodyDisabled>();
+        assert!(trace_flush(world).is_empty());
+        let after = snapshot(world);
+        assert_eq!(after.metadata_writes, before.metadata_writes + 2);
+        assert_eq!(after.moves, before.moves);
+        assert_eq!(after.pending, before.pending);
+        for child in children {
+            assert_eq!(
+                check(world, a, child, Kind::Dynamic, Some(body)).flags,
+                Flags::BODY_DISABLED
+            );
+        }
         assert_eq!(
-            check(world, a, child, Kind::Dynamic, Some(body)).flags,
-            Flags::BODY_DISABLED
+            check(world, b, peer, Kind::Dynamic, Some(peer)).flags,
+            Flags::empty()
         );
-    }
-    assert_eq!(
-        check(world, b, peer, Kind::Dynamic, Some(peer)).flags,
-        Flags::empty()
-    );
 
-    world.commands().entity(body).remove::<Site>();
-    world.flush();
+        world.commands().entity(body).remove::<Site>();
+        world.flush();
+    }
+    // Both a missing site and a rejected retag leave withdrawal authorized.
     for child in children {
         world.commands().entity(child).remove::<Collider>();
     }
@@ -1447,4 +1502,132 @@ fn site_admission_active_body_loses_site() {
             .is_empty()
     );
     check(world, b, peer, Kind::Dynamic, Some(peer));
+}
+
+enum Migration {
+    BodyOnly,
+    ShapeFirst,
+    BodyFirst,
+}
+
+#[test]
+fn site_admission_self_migration() {
+    for ordinary in [true, false] {
+        for edit in [Migration::ShapeFirst, Migration::BodyFirst] {
+            self_migration(ordinary, false, edit);
+        }
+    }
+}
+
+#[test]
+fn site_admission_self_migration_refuses_invalid_sibling() {
+    for edit in [
+        Migration::BodyOnly,
+        Migration::ShapeFirst,
+        Migration::BodyFirst,
+    ] {
+        self_migration(false, true, edit);
+    }
+}
+
+fn self_migration(ordinary: bool, invalid: bool, edit: Migration) {
+    let (mut app, site) = parity_app(ordinary);
+    let world = app.world_mut();
+    let (body, child, peer) = if let Some(a) = site {
+        let b = world.resource::<Sites>().spaces[1].id.unwrap();
+        let body = spawn(world, (a, RigidBody::Dynamic, shape()));
+        let child = spawn(world, (OwnedBy(body), ColliderOf { body }, shape()));
+        let peer = spawn(world, (b, RigidBody::Dynamic, shape()));
+        assert_eq!(key(world, body), key(world, peer));
+        (body, child, Some((b, peer)))
+    } else {
+        let body = spawn(world, (RigidBody::Dynamic, shape()));
+        let child = spawn(world, (ColliderOf { body }, shape()));
+        (body, child, None)
+    };
+    assert!(world.get::<ChildOf>(child).is_none());
+    assert!(
+        world
+            .get::<RigidBodyColliders>(body)
+            .unwrap()
+            .iter()
+            .eq([body, child])
+    );
+    let keys = [body, child].map(|e| key(world, e));
+    assert!(keys.iter().all(|k| k.tree_type() == Kind::Dynamic));
+    let update = |w: &mut World| {
+        let mut commands = w.commands();
+        let mut entity = commands.entity(body);
+        match edit {
+            Migration::BodyOnly => entity.insert(RigidBody::Kinematic),
+            Migration::ShapeFirst => entity.insert((shape(), RigidBody::Kinematic)),
+            Migration::BodyFirst => entity.insert((RigidBody::Kinematic, shape())),
+        };
+        body
+    };
+    if invalid {
+        world.commands().entity(child).remove::<OwnedBy>();
+        world.flush();
+        refused(world, update);
+        assert_eq!([body, child].map(|e| key(world, e)), keys);
+        let (b, other) = peer.unwrap();
+        assert_eq!(key(world, other), keys[0]);
+        check(world, b, other, Kind::Dynamic, Some(other));
+        for e in [body, child] {
+            check(world, site.unwrap(), e, Kind::Dynamic, Some(body));
+        }
+        world.commands().entity(child).insert(OwnedBy(body));
+        world.flush();
+    }
+    let refusals = world.get_resource::<Sites>().map(|s| s.refusals.len());
+    update(world);
+    let writes = trace_flush(world);
+    assert_eq!(writes.iter().filter(|p| p.is_none()).count(), 2);
+    assert_eq!(writes.iter().flatten().filter(|p| p.1 == child).count(), 1);
+    // The hierarchy refresh republishes the self collider after the body edit.
+    // A shape insert may also resize it, depending on observer order.
+    let self_writes = writes.iter().flatten().filter(|p| p.1 == body).count();
+    assert!((2..=3).contains(&self_writes));
+    for (k, e, owner, flags, layers) in writes.into_iter().flatten() {
+        assert_eq!(k.tree_type(), Kind::Kinematic);
+        assert_eq!(
+            (k, owner, flags, layers),
+            (
+                key(world, e),
+                Some(body),
+                Flags::empty(),
+                CollisionLayers::default()
+            )
+        );
+    }
+    assert_eq!(
+        world.get_resource::<Sites>().map(|s| s.refusals.len()),
+        refusals
+    );
+    if let Some((b, peer)) = peer {
+        assert_eq!(keys[0], key(world, peer));
+        check(world, b, peer, Kind::Dynamic, Some(peer));
+    }
+    for e in [body, child] {
+        if let Some(a) = site {
+            check(world, a, e, Kind::Kinematic, Some(body));
+        } else {
+            let trees = world.resource::<ColliderTrees>();
+            let moves = world.resource::<MovedProxies>();
+            let k = key(world, e);
+            let proxy = trees.get_proxy(k).unwrap();
+            assert_eq!((proxy.collider, proxy.body), (e, Some(body)));
+            assert!(moves.contains(k));
+            assert_eq!(moves.proxies().len(), 2);
+            assert_eq!(trees.tree_for_type(Kind::Kinematic).proxies.len(), 2);
+            assert!(
+                trees
+                    .tree_for_type(Kind::Kinematic)
+                    .moved_proxies
+                    .contains(&k.id())
+            );
+            assert!(trees.tree_for_type(Kind::Dynamic).proxies.is_empty());
+            assert!(trees.tree_for_type(Kind::Dynamic).moved_proxies.is_empty());
+        }
+    }
 }
