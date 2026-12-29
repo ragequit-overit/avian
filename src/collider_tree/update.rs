@@ -68,12 +68,17 @@ impl<C: AnyCollider> Plugin for ColliderTreeUpdatePlugin<C> {
                 .before(PhysicsStepSystems::Last),
         );
 
+        #[cfg(all(test, feature = "default-collider"))]
+        if app.world().contains_resource::<site_admission::Sites>() {
+            Self::register_observers::<site_admission::Sites>(app);
+            return;
+        }
         Self::register_observers::<Ordinary>(app);
     }
 }
 
 #[cfg(all(test, feature = "default-collider"))]
-mod site_admission;
+pub(crate) mod site_admission;
 
 // Both the tree set and its local movement records must be selected before
 // removing an old proxy, even when the replacement changes tree type.
@@ -863,6 +868,21 @@ pub struct EnlargedProxies {
 }
 
 impl EnlargedProxies {
+    #[inline]
+    fn mark(&self, trees: &ColliderTrees, key: ColliderTreeProxyKey) {
+        let kind = key.tree_type();
+        self.bit_vec_for_type(kind)
+            .thread_local
+            .get_or(|| {
+                let capacity = trees.tree_for_type(kind).proxies.capacity();
+                let mut bits = BitVec::new(capacity);
+                bits.set_bit_count_and_clear(capacity);
+                RefCell::new(bits)
+            })
+            .borrow_mut()
+            .set(key.id().index());
+    }
+
     /// Returns the bit vector for the given [`ColliderTreeType`].
     #[inline]
     pub const fn bit_vec_for_type(&self, tree_type: ColliderTreeType) -> &EnlargedProxiesBitVec {
@@ -922,6 +942,92 @@ impl EnlargedProxiesBitVec {
     }
 }
 
+// The parallel pass borrows only the selected trees and scratch. Combine
+// and refit with the very same movement list once all workers have joined.
+enum UpdateBatch<'a> {
+    Single(
+        &'a mut ColliderTrees,
+        &'a mut MovedProxies,
+        &'a mut EnlargedProxies,
+    ),
+    #[cfg(all(test, feature = "default-collider"))]
+    Sites(site_admission::routing::Batch<'a>),
+}
+
+impl<'a> UpdateBatch<'a> {
+    fn new(
+        trees: ResMut<'a, ColliderTrees>,
+        moves: ResMut<'a, MovedProxies>,
+        scratch: ResMut<'a, EnlargedProxies>,
+        #[cfg(all(test, feature = "default-collider"))] routed: Option<
+            site_admission::routing::Batch<'a>,
+        >,
+    ) -> Self {
+        #[cfg(all(test, feature = "default-collider"))]
+        if let Some(sites) = routed {
+            return Self::Sites(sites);
+        }
+        Self::Single(trees.into_inner(), moves.into_inner(), scratch.into_inner())
+    }
+
+    #[inline]
+    fn each(
+        &mut self,
+        mut f: impl FnMut(&mut ColliderTrees, &mut MovedProxies, &mut EnlargedProxies),
+    ) {
+        match self {
+            Self::Single(t, m, e) => f(t, m, e),
+            #[cfg(all(test, feature = "default-collider"))]
+            Self::Sites(batch) => batch.each(f),
+        }
+    }
+
+    fn prepare(&mut self, kinds: &[ColliderTreeType]) {
+        self.each(|trees, _, scratch| {
+            for &kind in kinds {
+                scratch
+                    .bit_vec_for_type_mut(kind)
+                    .clear_and_set_capacity(trees.tree_for_type(kind).proxies.capacity());
+            }
+        });
+    }
+
+    #[inline]
+    fn select(
+        &self,
+        _entity: Entity,
+        _key: ColliderTreeProxyKey,
+    ) -> Option<(&ColliderTrees, &EnlargedProxies, bool)> {
+        match self {
+            Self::Single(t, _, e) => Some((t, e, false)),
+            #[cfg(all(test, feature = "default-collider"))]
+            Self::Sites(batch) => batch.select(_entity, _key),
+        }
+    }
+
+    fn refit(
+        &mut self,
+        kinds: &[ColliderTreeType],
+        aabbs: &Query<&EnlargedAabb, Without<ColliderDisabled>>,
+    ) {
+        self.each(|trees, moves, scratch| {
+            for &kind in kinds {
+                update_tree_for_moved_proxies(
+                    kind,
+                    trees.tree_for_type_mut(kind),
+                    scratch.bit_vec_for_type_mut(kind),
+                    aabbs,
+                    moves,
+                );
+            }
+        });
+        #[cfg(all(test, feature = "default-collider"))]
+        if let Self::Sites(batch) = self {
+            batch.finish();
+        }
+    }
+}
+
 /// Updates the AABBs of the colliders of each [`SolverBody`] (awake dynamic and kinematic bodies)
 /// after the physics step.
 ///
@@ -960,9 +1066,10 @@ fn update_solver_body_aabbs<C: AnyCollider>(
     narrow_phase_config: Res<NarrowPhaseConfig>,
     length_unit: Res<PhysicsLengthUnit>,
     time: Res<Time>,
-    mut trees: ResMut<ColliderTrees>,
-    mut moved_proxies: ResMut<MovedProxies>,
-    mut enlarged_proxies: ResMut<EnlargedProxies>,
+    trees: ResMut<ColliderTrees>,
+    moved_proxies: ResMut<MovedProxies>,
+    enlarged_proxies: ResMut<EnlargedProxies>,
+    #[cfg(all(test, feature = "default-collider"))] routed: Option<site_admission::routing::Writes>,
     collider_context: StaticSystemParam<C::Context>,
     mut diagnostics: ResMut<ColliderTreeDiagnostics>,
     mut last_tick: ResMut<LastDynamicKinematicAabbUpdate>,
@@ -972,15 +1079,15 @@ fn update_solver_body_aabbs<C: AnyCollider>(
 
     let this_run = system_tick.this_run();
 
-    // An upper bound on the number of proxies, for sizing the bit vectors.
-    // TODO: Use a better way to track the number of proxies.
-    let cap_dynamic = trees.dynamic_tree.proxies.capacity();
-    let cap_kinematic = trees.kinematic_tree.proxies.capacity();
-
-    // Clear and resize the enlarged proxy structures.
-    let e = &mut enlarged_proxies;
-    e.dynamic_proxies.clear_and_set_capacity(cap_dynamic);
-    e.kinematic_proxies.clear_and_set_capacity(cap_kinematic);
+    let kinds = &[ColliderTreeType::Dynamic, ColliderTreeType::Kinematic];
+    let mut batch = UpdateBatch::new(
+        trees,
+        moved_proxies,
+        enlarged_proxies,
+        #[cfg(all(test, feature = "default-collider"))]
+        routed.map(|sites| sites.begin(true)),
+    );
+    batch.prepare(kinds);
 
     // A small, fixed contact tolerance is added to each AABB so the narrow phase
     // can predict slightly separated contacts.
@@ -1008,6 +1115,9 @@ fn update_solver_body_aabbs<C: AnyCollider>(
                     continue;
                 };
 
+                let Some((trees, scratch, _)) = batch.select(collider_entity, *proxy_key) else {
+                    continue;
+                };
                 let collision_margin = collision_margin.map_or(0.0, |margin| margin.0);
 
                 let context = ColliderContext::new(collider_entity, &*collider_context);
@@ -1035,14 +1145,18 @@ fn update_solver_body_aabbs<C: AnyCollider>(
                     let end_rot = *rot * Rotation::radians(ang_vel.0 * delta_secs);
                     #[cfg(feature = "3d")]
                     let end_rot =
-                        (Quat::from_scaled_axis(ang_vel.0 * delta_secs) * rot.0)
-                            .fast_renormalize();
+                        (Quat::from_scaled_axis(ang_vel.0 * delta_secs) * rot.0).fast_renormalize();
 
-                    collider
-                        .swept_aabb_with_context(pos.0, *rot, pos.0 + movement.real(), end_rot,growth, context)
+                    collider.swept_aabb_with_context(
+                        pos.0,
+                        *rot,
+                        pos.0 + movement.real(),
+                        end_rot,
+                        growth,
+                        context,
+                    )
                 } else {
-                    collider
-                        .aabb_with_context(pos.0, *rot, growth, context)
+                    collider.aabb_with_context(pos.0, *rot, growth, context)
                 };
 
                 // Recompute the cached AABB margin if the collider shape changed.
@@ -1059,39 +1173,15 @@ fn update_solver_body_aabbs<C: AnyCollider>(
                 let moved = enlarged_aabb.update(&aabb, aabb_margin.0);
 
                 if moved {
-                    let tree_type = proxy_key.tree_type();
-                    let mut thread_local_bit_vec = enlarged_proxies
-                        .bit_vec_for_type(tree_type)
-                        .thread_local
-                        .get_or(|| {
-                            let capacity = match tree_type {
-                                ColliderTreeType::Dynamic => cap_dynamic,
-                                ColliderTreeType::Kinematic => cap_kinematic,
-                                _ => unreachable!("Static or standalone proxy {proxy_key:?} moved in dynamic AABB update"),
-                            };
-                            let mut bit_vec = BitVec::new(capacity);
-                            bit_vec.set_bit_count_and_clear(capacity);
-                            RefCell::new(bit_vec)
-                        })
-                        .borrow_mut();
-
-                    thread_local_bit_vec.set(proxy_key.id().index());
+                    debug_assert!(proxy_key.is_dynamic() || proxy_key.is_kinematic());
+                    scratch.mark(trees, *proxy_key);
                 }
             }
         },
     );
 
     // Update the AABBs of moved proxies in the dynamic and kinematic trees.
-    let aabb_query = colliders.p1();
-    for &tree_type in &[ColliderTreeType::Dynamic, ColliderTreeType::Kinematic] {
-        update_tree_for_moved_proxies(
-            tree_type,
-            trees.tree_for_type_mut(tree_type),
-            enlarged_proxies.bit_vec_for_type_mut(tree_type),
-            &aabb_query,
-            &mut moved_proxies,
-        );
-    }
+    batch.refit(kinds, &colliders.p1());
 
     // Update the last update tick.
     // TODO: Remove this
@@ -1121,9 +1211,10 @@ pub fn update_moved_collider_aabbs<C: AnyCollider>(
     )>,
     narrow_phase_config: Res<NarrowPhaseConfig>,
     length_unit: Res<PhysicsLengthUnit>,
-    mut trees: ResMut<ColliderTrees>,
-    mut moved_proxies: ResMut<MovedProxies>,
-    mut enlarged_proxies: ResMut<EnlargedProxies>,
+    trees: ResMut<ColliderTrees>,
+    moved_proxies: ResMut<MovedProxies>,
+    enlarged_proxies: ResMut<EnlargedProxies>,
+    #[cfg(all(test, feature = "default-collider"))] routed: Option<site_admission::routing::Writes>,
     collider_context: StaticSystemParam<C::Context>,
     mut diagnostics: ResMut<ColliderTreeDiagnostics>,
     last_tick: Res<LastPhysicsTick>,
@@ -1133,18 +1224,15 @@ pub fn update_moved_collider_aabbs<C: AnyCollider>(
 
     let this_run = system_tick.this_run();
 
-    // An upper bound on the number of proxies, for sizing the bit vectors.
-    let cap_dynamic = trees.dynamic_tree.proxies.capacity();
-    let cap_kinematic = trees.kinematic_tree.proxies.capacity();
-    let cap_static = trees.static_tree.proxies.capacity();
-    let cap_standalone = trees.standalone_tree.proxies.capacity();
-
-    // Clear and resize the enlarged proxy structures.
-    let e = &mut enlarged_proxies;
-    e.dynamic_proxies.clear_and_set_capacity(cap_dynamic);
-    e.kinematic_proxies.clear_and_set_capacity(cap_kinematic);
-    e.static_proxies.clear_and_set_capacity(cap_static);
-    e.standalone_proxies.clear_and_set_capacity(cap_standalone);
+    let kinds = &ColliderTreeType::ALL;
+    let mut batch = UpdateBatch::new(
+        trees,
+        moved_proxies,
+        enlarged_proxies,
+        #[cfg(all(test, feature = "default-collider"))]
+        routed.map(|sites| sites.begin(false)),
+    );
+    batch.prepare(kinds);
 
     // A small, fixed contact tolerance is added to each AABB so the narrow phase
     // can predict slightly separated contacts.
@@ -1167,8 +1255,12 @@ pub fn update_moved_collider_aabbs<C: AnyCollider>(
             collision_margin,
             proxy_key,
         )| {
+            let Some((trees, scratch, retry)) = batch.select(entity, *proxy_key) else {
+                return;
+            };
             // Skip if the collider's AABB can't have changed since the last physics tick.
-            let collider_changed = collider.last_changed().is_newer_than(last_tick.0, this_run);
+            let collider_changed =
+                retry || collider.last_changed().is_newer_than(last_tick.0, this_run);
             if !pos.last_changed().is_newer_than(last_tick.0, this_run)
                 && !rot.last_changed().is_newer_than(last_tick.0, this_run)
                 && !collider_changed
@@ -1203,39 +1295,13 @@ pub fn update_moved_collider_aabbs<C: AnyCollider>(
             let moved = enlarged_aabb.update(&aabb, margin);
 
             if moved {
-                let tree_type = proxy_key.tree_type();
-                let mut thread_local_bit_vec = enlarged_proxies
-                    .bit_vec_for_type(tree_type)
-                    .thread_local
-                    .get_or(|| {
-                        let capacity = match tree_type {
-                            ColliderTreeType::Dynamic => cap_dynamic,
-                            ColliderTreeType::Kinematic => cap_kinematic,
-                            ColliderTreeType::Static => cap_static,
-                            ColliderTreeType::Standalone => cap_standalone,
-                        };
-                        let mut bit_vec = BitVec::new(capacity);
-                        bit_vec.set_bit_count_and_clear(capacity);
-                        RefCell::new(bit_vec)
-                    })
-                    .borrow_mut();
-
-                thread_local_bit_vec.set(proxy_key.id().index());
+                scratch.mark(trees, *proxy_key);
             }
         },
     );
 
     // Reinsert moved proxies in each tree.
-    let aabb_query = colliders.p1();
-    for tree_type in ColliderTreeType::ALL {
-        update_tree_for_moved_proxies(
-            tree_type,
-            trees.tree_for_type_mut(tree_type),
-            enlarged_proxies.bit_vec_for_type_mut(tree_type),
-            &aabb_query,
-            &mut moved_proxies,
-        );
-    }
+    batch.refit(kinds, &colliders.p1());
 
     diagnostics.update += start.elapsed();
 }
@@ -1333,7 +1399,20 @@ fn update_tree(
     }
 }
 
-fn clear_moved_proxies(mut moved_proxies: ResMut<MovedProxies>, mut trees: ResMut<ColliderTrees>) {
+fn clear_moved_proxies(
+    mut moved_proxies: ResMut<MovedProxies>,
+    mut trees: ResMut<ColliderTrees>,
+    #[cfg(all(test, feature = "default-collider"))] routed: Option<site_admission::routing::Writes>,
+) {
+    #[cfg(all(test, feature = "default-collider"))]
+    if let Some(sites) = routed {
+        sites.begin(true).each(|t, m, _| clear_moves(m, t));
+        return;
+    }
+    clear_moves(&mut moved_proxies, &mut trees);
+}
+
+fn clear_moves(moved_proxies: &mut MovedProxies, trees: &mut ColliderTrees) {
     moved_proxies.clear();
     trees.iter_trees_mut().for_each(|t| t.moved_proxies.clear());
 }

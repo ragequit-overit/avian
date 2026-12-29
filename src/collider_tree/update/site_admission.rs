@@ -1,4 +1,5 @@
-//! Private observer composition. No physics schedule runs with these sites.
+//! Private observer composition, also used by the closed scheduled tests.
+pub(crate) mod routing;
 use super::*;
 use ColliderTreeProxyFlags as Flags;
 use ColliderTreeProxyKey as Key;
@@ -6,14 +7,14 @@ use ColliderTreeType as Kind;
 
 #[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
 #[component(immutable)]
-struct Site {
+pub(super) struct Site {
     root: Entity,
     generation: u64,
 }
 
 #[derive(Component)]
 #[component(immutable)]
-struct OwnedBy(Entity);
+pub(super) struct OwnedBy(Entity);
 
 #[derive(Default)]
 struct Space {
@@ -21,6 +22,8 @@ struct Space {
     trees: ColliderTrees,
     moves: MovedProxies,
     scratch: EnlargedProxies,
+    retry: bool,
+    visits: core::sync::atomic::AtomicUsize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,7 +35,7 @@ struct Admission {
 }
 
 #[derive(Resource, Default)]
-struct Sites {
+pub(super) struct Sites {
     spaces: [Space; 2],
     generation: u64,
     live: HashMap<Entity, Admission>,
@@ -1631,3 +1634,5 @@ fn self_migration(ordinary: bool, invalid: bool, edit: Migration) {
         }
     }
 }
+
+mod site_routing;
