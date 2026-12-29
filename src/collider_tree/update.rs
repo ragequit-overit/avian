@@ -20,6 +20,7 @@ use bevy::{
         change_detection::Tick,
         component::Components,
         entity_disabling::Disabled,
+        event::EntityComponentsTrigger,
         query::QueryFilter,
         system::{StaticSystemParam, SystemChangeTick, SystemParam, SystemParamItem},
     },
@@ -120,6 +121,7 @@ trait Storage: 'static {
         _: &mut SystemParamItem<Self::Trees>,
         _: Entity,
         _: &RigidBodyColliders,
+        _: Membership<'_>,
         _: impl Fn(Entity) -> Option<ColliderTreeProxyKey>,
     ) -> bool {
         true
@@ -130,29 +132,75 @@ trait Storage: 'static {
         trees: &'a mut SystemParamItem<Self::Trees>,
         collider: Entity,
         key: ColliderTreeProxyKey,
+        membership: Membership<'_>,
     ) -> Option<&'a mut ColliderTreeProxy>;
 }
 
-// Remove observers can still read every component of the old bundle.
-// Use the same membership check for both the proxy and its authorization.
+// Discard and Remove still see the old components. The transition only
+// applies to its event entity, which may be a collider or its owner.
 #[derive(Clone, Copy)]
 enum Membership<'a> {
     Current,
-    AfterRemoval(&'a Archetype, &'a Components),
+    Transition {
+        entity: Entity,
+        old: &'a Archetype,
+        next: &'a Archetype,
+        components: &'a Components,
+    },
 }
 
-impl Membership<'_> {
-    fn retains<T: Component>(self) -> bool {
+impl<'a> Membership<'a> {
+    fn transition(
+        entity: Entity,
+        trigger: &EntityComponentsTrigger<'a>,
+        components: &'a Components,
+    ) -> Option<Self> {
+        Some(Self::Transition {
+            entity,
+            old: trigger.old_archetype?,
+            next: trigger.new_archetype?,
+            components,
+        })
+    }
+
+    fn retains<T: Component>(self, target: Entity) -> bool {
         match self {
-            Self::Current => true,
-            Self::AfterRemoval(next, components) => components
+            Self::Transition {
+                entity,
+                next,
+                components,
+                ..
+            } if entity == target => components
                 .valid_component_id::<T>()
                 .is_some_and(|id| next.contains(id)),
+            _ => true,
         }
     }
 
-    fn surviving<T: Component>(self, value: Option<&T>) -> Option<&T> {
-        value.filter(|_| self.retains::<T>())
+    fn removed<T: Component>(self, target: Entity) -> bool {
+        let Self::Transition {
+            entity,
+            old,
+            next,
+            components,
+        } = self
+        else {
+            return false;
+        };
+        entity == target
+            && components
+                .valid_component_id::<T>()
+                .is_some_and(|id| old.contains(id) && !next.contains(id))
+    }
+
+    fn surviving<T: Component>(self, target: Entity, value: Option<&T>) -> Option<&T> {
+        value.filter(|_| self.retains::<T>(target))
+    }
+
+    // Withdrawal or detach handles its own proxy, independently of the
+    // order in which observers for other removed components are called.
+    fn edits_existing<C: AnyCollider>(self, collider: Entity) -> bool {
+        self.retains::<C>(collider) && !self.removed::<ColliderOf>(collider)
     }
 }
 
@@ -189,6 +237,7 @@ impl Storage for Ordinary {
         trees: &'a mut SystemParamItem<Self::Trees>,
         collider: Entity,
         key: ColliderTreeProxyKey,
+        _: Membership<'_>,
     ) -> Option<&'a mut ColliderTreeProxy> {
         trees.get_proxy_mut(key).filter(|p| p.collider == collider)
     }
@@ -331,81 +380,24 @@ impl<C: AnyCollider> ColliderTreeUpdatePlugin<C> {
         // Case 2
         app.add_observer(remove_from_tree_on::<S, Remove<C>, Allow<Disabled>>);
 
-        // Case 3
+        // Cases 3 and 4. One removal bundle can both detach and reenable.
+        // Case 2 alone handles a collider leaving in the same operation.
         app.add_observer(
-            |trigger: On<Remove<ColliderOf>>,
-             mut collider_query: Query<
-                (
-                    &mut ColliderTreeProxyKey,
-                    &EnlargedAabb,
-                    Option<&CollisionLayers>,
-                    Has<Sensor>,
-                    Has<CollisionEventsEnabled>,
-                    Option<&ActiveCollisionHooks>,
-                ),
-                (With<C>, Without<ColliderDisabled>),
-            >,
-             mut trees: StaticSystemParam<S::Trees>,
-             mut moved_proxies: StaticSystemParam<S::Moves>| {
-                let entity = trigger.entity;
-
-                let Ok((
-                    proxy_key,
-                    enlarged_aabb,
-                    layers,
-                    is_sensor,
-                    has_contact_events,
-                    active_hooks,
-                )) = collider_query.get_mut(entity)
+            |event: On<Remove<(ColliderOf, Disabled, ColliderDisabled)>>,
+             components: &Components,
+             mut insertion: TreeInsertion<S, Allow<Disabled>>| {
+                let entity = event.entity;
+                let Some(remaining) = Membership::transition(entity, event.trigger(), components)
                 else {
                     return;
                 };
-
-                if *proxy_key == ColliderTreeProxyKey::PLACEHOLDER {
-                    return;
-                }
-                let proxy = ColliderTreeProxy {
-                    collider: entity,
-                    body: None,
-                    layers: layers.copied().unwrap_or_default(),
-                    flags: ColliderTreeProxyFlags::new(
-                        is_sensor,
-                        false,
-                        has_contact_events,
-                        active_hooks.copied().unwrap_or_default(),
-                    ),
-                };
-
-                S::publish(
-                    &mut trees,
-                    &mut moved_proxies,
-                    proxy_key,
-                    ColliderTreeType::Standalone,
-                    enlarged_aabb,
-                    proxy,
-                    Membership::Current,
-                );
-            },
-        );
-
-        // Case 4. Remove sees the old components. Check the destination
-        // archetype once for the whole bundle, including removal of both
-        // markers, removal of the collider itself, and despawn.
-        app.add_observer(
-            |event: On<Remove<(Disabled, ColliderDisabled)>>,
-             components: &Components,
-             mut insertion: TreeInsertion<S, Allow<Disabled>>| {
-                let Some(next) = event.trigger().new_archetype else {
-                    return;
-                };
-                let remaining = Membership::AfterRemoval(next, components);
-                if remaining.retains::<C>()
-                    && !remaining.retains::<Disabled>()
-                    && !remaining.retains::<ColliderDisabled>()
-                    && remaining.retains::<ColliderTreeProxyKey>()
-                    && remaining.retains::<EnlargedAabb>()
+                if remaining.retains::<C>(entity)
+                    && !remaining.retains::<Disabled>(entity)
+                    && !remaining.retains::<ColliderDisabled>(entity)
+                    && remaining.retains::<ColliderTreeProxyKey>(entity)
+                    && remaining.retains::<EnlargedAabb>(entity)
                 {
-                    insertion.add(event.entity, remaining);
+                    insertion.add(entity, remaining);
                 }
             },
         );
@@ -439,9 +431,13 @@ impl<C: AnyCollider> ColliderTreeUpdatePlugin<C> {
                     return;
                 };
 
-                if !S::validate_body(&mut trees, entity, body_colliders, |e| {
-                    collider_query.get(e).ok().map(|data| *data.1)
-                }) {
+                if !S::validate_body(
+                    &mut trees,
+                    entity,
+                    body_colliders,
+                    Membership::Current,
+                    |e| collider_query.get(e).ok().map(|data| *data.1),
+                ) {
                     return;
                 }
 
@@ -506,7 +502,9 @@ impl<C: AnyCollider> ColliderTreeUpdatePlugin<C> {
                 };
 
                 // Set sensor flag.
-                if let Some(proxy) = S::proxy_mut(&mut trees, entity, *proxy_key) {
+                if let Some(proxy) =
+                    S::proxy_mut(&mut trees, entity, *proxy_key, Membership::Current)
+                {
                     proxy.flags.insert(ColliderTreeProxyFlags::SENSOR);
                 }
             },
@@ -515,16 +513,24 @@ impl<C: AnyCollider> ColliderTreeUpdatePlugin<C> {
         // Case 8
         app.add_observer(
             |trigger: On<Remove<Sensor>>,
+             components: &Components,
              mut collider_query: Query<&ColliderTreeProxyKey, Without<ColliderDisabled>>,
              mut trees: StaticSystemParam<S::Trees>| {
                 let entity = trigger.entity;
+                let Some(remaining) = Membership::transition(entity, trigger.trigger(), components)
+                else {
+                    return;
+                };
+                if !remaining.edits_existing::<C>(entity) {
+                    return;
+                }
 
                 let Ok(proxy_key) = collider_query.get_mut(entity) else {
                     return;
                 };
 
                 // Unset sensor flag.
-                if let Some(proxy) = S::proxy_mut(&mut trees, entity, *proxy_key) {
+                if let Some(proxy) = S::proxy_mut(&mut trees, entity, *proxy_key, remaining) {
                     proxy.flags.remove(ColliderTreeProxyFlags::SENSOR);
                 }
             },
@@ -545,7 +551,9 @@ impl<C: AnyCollider> ColliderTreeUpdatePlugin<C> {
                 };
 
                 // Update layers.
-                if let Some(proxy) = S::proxy_mut(&mut trees, entity, *proxy_key) {
+                if let Some(proxy) =
+                    S::proxy_mut(&mut trees, entity, *proxy_key, Membership::Current)
+                {
                     proxy.layers = layers.copied().unwrap_or_default();
                 }
             },
@@ -566,7 +574,9 @@ impl<C: AnyCollider> ColliderTreeUpdatePlugin<C> {
                 };
 
                 // Update active hooks flags.
-                if let Some(proxy) = S::proxy_mut(&mut trees, entity, *proxy_key) {
+                if let Some(proxy) =
+                    S::proxy_mut(&mut trees, entity, *proxy_key, Membership::Current)
+                {
                     proxy.flags.set(
                         ColliderTreeProxyFlags::CUSTOM_FILTER,
                         active_hooks
@@ -579,28 +589,38 @@ impl<C: AnyCollider> ColliderTreeUpdatePlugin<C> {
         // Case 11
         app.add_observer(
             |trigger: On<Discard<RigidBodyDisabled>>,
+             components: &Components,
              body_query: Query<(&RigidBodyColliders, Has<RigidBodyDisabled>)>,
              mut collider_query: Query<&ColliderTreeProxyKey, Without<ColliderDisabled>>,
              mut trees: StaticSystemParam<S::Trees>| {
                 let entity = trigger.entity;
+                let Some(remaining) = Membership::transition(entity, trigger.trigger(), components)
+                else {
+                    return;
+                };
 
                 let Ok((body_colliders, is_body_disabled)) = body_query.get(entity) else {
                     return;
                 };
 
-                if !S::validate_body(&mut trees, entity, body_colliders, |e| {
+                if !S::validate_body(&mut trees, entity, body_colliders, remaining, |e| {
                     collider_query.get(e).ok().copied()
                 }) {
                     return;
                 }
 
                 for collider_entity in body_colliders.iter() {
+                    if !remaining.edits_existing::<C>(collider_entity) {
+                        continue;
+                    }
                     let Ok(proxy_key) = collider_query.get_mut(collider_entity) else {
                         continue;
                     };
 
                     // Update body disabled flag.
-                    if let Some(proxy) = S::proxy_mut(&mut trees, collider_entity, *proxy_key) {
+                    if let Some(proxy) =
+                        S::proxy_mut(&mut trees, collider_entity, *proxy_key, remaining)
+                    {
                         proxy
                             .flags
                             .set(ColliderTreeProxyFlags::BODY_DISABLED, is_body_disabled);
@@ -649,12 +669,19 @@ impl<S: Storage, F: QueryFilter + 'static> TreeInsertion<'_, '_, S, F> {
             return;
         };
 
-        // Only a self-attachment shares this entity's removal bundle.
-        let keep_body = membership.retains::<RigidBody>();
-        let is_body = is_body && keep_body;
+        // Detach alone cannot readmit an already withdrawn collider.
+        if *proxy_key == ColliderTreeProxyKey::PLACEHOLDER
+            && membership.removed::<ColliderOf>(entity)
+            && !membership.removed::<Disabled>(entity)
+            && !membership.removed::<ColliderDisabled>(entity)
+        {
+            return;
+        }
+
+        let is_body = is_body && membership.retains::<RigidBody>(entity);
         let collider_of = membership
-            .surviving(collider_of)
-            .filter(|c| c.body != entity || keep_body);
+            .surviving(entity, collider_of)
+            .filter(|c| membership.retains::<RigidBody>(c.body));
 
         // If the collider is on the same entity as a rigid body but does not have `ColliderOf` yet,
         // it is about to be inserted by the `ColliderHierarchyPlugin`. Adding it to the standalone tree
@@ -674,14 +701,17 @@ impl<S: Storage, F: QueryFilter + 'static> TreeInsertion<'_, '_, S, F> {
         let proxy = ColliderTreeProxy {
             collider: entity,
             body,
-            layers: membership.surviving(layers).copied().unwrap_or_default(),
+            layers: membership
+                .surviving(entity, layers)
+                .copied()
+                .unwrap_or_default(),
             flags: ColliderTreeProxyFlags::new(
-                is_sensor && membership.retains::<Sensor>(),
+                is_sensor && membership.retains::<Sensor>(entity),
                 is_body_disabled
-                    && (body != Some(entity) || membership.retains::<RigidBodyDisabled>()),
-                has_contact_events && membership.retains::<CollisionEventsEnabled>(),
+                    && body.is_some_and(|b| membership.retains::<RigidBodyDisabled>(b)),
+                has_contact_events && membership.retains::<CollisionEventsEnabled>(entity),
                 membership
-                    .surviving(active_hooks)
+                    .surviving(entity, active_hooks)
                     .copied()
                     .unwrap_or_default(),
             ),
