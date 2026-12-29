@@ -36,6 +36,7 @@ struct Admission {
 
 #[derive(Resource, Default)]
 pub(super) struct Sites {
+    awaiting_refit: core::sync::atomic::AtomicBool,
     spaces: [Space; 2],
     generation: u64,
     live: HashMap<Entity, Admission>,

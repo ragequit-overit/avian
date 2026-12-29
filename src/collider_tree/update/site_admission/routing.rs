@@ -154,6 +154,9 @@ impl Batch<'_> {
     }
 
     pub(crate) fn finish(&mut self) {
+        // Reopen spatial reads only after native refit. Spaces skipped
+        // locally still have their own retry flag.
+        *self.sites.awaiting_refit.get_mut() = false;
         for (s, ready) in self.sites.spaces.iter_mut().zip(self.ready) {
             if ready {
                 s.retry = false;
@@ -188,6 +191,10 @@ impl Reads<'_, '_> {
 // still be withheld locally by the update and collection systems.
 pub(super) fn may_advance(reads: Reads, graph: Res<ContactGraph>) -> bool {
     let sites = &reads.sites;
+    // This read-only run condition precedes every attempted step. If it
+    // refuses, the outer casters still run but neither bounds pass does.
+    // Repairing a binding alone cannot publish intervening pose edits.
+    sites.awaiting_refit.store(true, Ordering::Relaxed);
     let mut paired = [false; 2];
     for pair in graph.active_pairs().iter().chain(graph.sleeping_pairs()) {
         let (Some(a), Some(b)) = (
@@ -220,6 +227,9 @@ pub(crate) struct Selection<'w, 's> {
 impl Selection<'_, '_> {
     fn enter(&mut self, site: Site) -> bool {
         *self.selected = None;
+        if self.reads.sites.awaiting_refit.load(Ordering::Relaxed) {
+            return false;
+        }
         if self
             .reads
             .sites

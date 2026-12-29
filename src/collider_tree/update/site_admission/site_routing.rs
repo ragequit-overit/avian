@@ -969,6 +969,7 @@ fn site_routing_refusal_and_recovery() {
     let wall_a = wall(w, a, 1., 1.);
     let wall_b = wall(w, b, 1., 1.);
     let ray = caster(w, a);
+    let peer = caster(w, b);
     app.update();
     check_caster(app.world(), ray, Some(wall_a));
     let saved = bounds(app.world(), 0, wall_a);
@@ -999,7 +1000,9 @@ fn site_routing_refusal_and_recovery() {
         assert!(!available(w, a));
         app.update();
         let w = app.world_mut();
-        assert_eq!(visits(w), [0, 0]);
+        assert_eq!(visits(w), [0, 8]);
+        check_caster(w, peer, Some(wall_b));
+        assert_eq!(w.get::<RayHits>(peer).unwrap()[0].distance, 2.);
         check_caster(w, ray, None);
         assert_eq!(*w.get::<ColliderAabb>(wall_a).unwrap(), saved.0);
         assert_eq!(w.get::<EnlargedAabb>(wall_a).unwrap().get(), saved.1);
@@ -1223,7 +1226,10 @@ fn site_routing_dependent_casters() {
     }
 }
 
-#[derive(Resource, Debug, PartialEq)]
+#[derive(Resource, Default)]
+struct CollectionSample(Option<Incoming>);
+
+#[derive(Debug, PartialEq)]
 struct Incoming {
     pose: RVector,
     velocity: Vector,
@@ -1261,48 +1267,72 @@ fn recovery(routed: bool) -> (Incoming, Sample) {
         w.entity_mut(target).insert(a);
     }
     assert!(!w.resource::<ContactGraph>().contains(body, target));
-    app.add_systems(
+    app.init_resource::<CollectionSample>().add_systems(
         PhysicsSchedule,
-        (move |w: &mut World| {
-            let key = key(w, body);
-            let (trees, moves) = if let Some(sites) = w.get_resource::<Sites>() {
+        (move |bodies: Query<(
+            &Key,
+            &Position,
+            &LinearVelocity,
+            &ColliderAabb,
+            &ColliderAabbMargin,
+        )>,
+               enlarged: Query<&EnlargedAabb>,
+               sites: Option<Res<Sites>>,
+               trees: Res<ColliderTrees>,
+               moves: Res<MovedProxies>,
+               graph: Res<ContactGraph>,
+               config: Res<NarrowPhaseConfig>,
+               unit: Res<PhysicsLengthUnit>,
+               mut sample: ResMut<CollectionSample>| {
+            let (&key, position, velocity, &tight, margin) = bodies.get(body).unwrap();
+            assert_eq!(sites.is_some(), routed);
+            let (trees, moves) = if let Some(sites) = &sites {
                 let space = &sites.spaces[0];
                 (&space.trees, &space.moves)
             } else {
-                (w.resource::<ColliderTrees>(), w.resource::<MovedProxies>())
+                (&*trees, &*moves)
             };
-            let leaf = w.get::<EnlargedAabb>(body).unwrap().get();
+            let leaf = enlarged.get(body).unwrap().get();
             assert_eq!(
                 trees.dynamic_tree.get_proxy_aabb(key.id()),
                 Some(Aabb::from(leaf))
             );
             let incoming = Incoming {
-                pose: w.get::<Position>(body).unwrap().0,
-                velocity: w.get::<LinearVelocity>(body).unwrap().0,
-                tight: *w.get::<ColliderAabb>(body).unwrap(),
+                pose: position.0,
+                velocity: velocity.0,
+                tight,
                 leaf,
                 keys: moves.proxies().to_vec(),
-                pair: w.resource::<ContactGraph>().contains(body, target),
+                pair: graph.contains(body, target),
             };
-            let growth = w.resource::<NarrowPhaseConfig>().contact_tolerance
-                * w.resource::<PhysicsLengthUnit>().0;
-            let plain = ball().aabb(incoming.pose, Rot::IDENTITY, growth);
-            let wall = w.get::<EnlargedAabb>(target).unwrap().get();
-            assert!(plain.max.x + w.get::<ColliderAabbMargin>(body).unwrap().0 < wall.min.x);
+            let plain = ball().aabb(
+                incoming.pose,
+                Rot::IDENTITY,
+                config.contact_tolerance * unit.0,
+            );
+            let wall = enlarged.get(target).unwrap().get();
+            assert!(plain.max.x + margin.0 < wall.min.x);
             eprintln!(
                 "routed {routed} plain {} wall {} {incoming:?}",
                 plain.max.x, wall.min.x
             );
             assert!(incoming.tight.intersects(&wall) && incoming.pair);
             assert_eq!(incoming.keys, [key]);
-            w.insert_resource(incoming);
+            assert!(sample.0.replace(incoming).is_none());
         })
         .after(BroadPhaseSystems::CollectCollisions)
         .before(PhysicsStepSystems::NarrowPhase),
     );
     app.update();
     let state = sample(app.world(), body, &[target, Entity::PLACEHOLDER]);
-    (app.world_mut().remove_resource().unwrap(), state)
+    (
+        app.world_mut()
+            .resource_mut::<CollectionSample>()
+            .0
+            .take()
+            .unwrap(),
+        state,
+    )
 }
 
 #[test]
@@ -1313,18 +1343,76 @@ fn site_routing_speculative_recovery() {
     assert_eq!(repaired, isolated);
 }
 
+// The only B target moves between two disjoint boxes, both in casting range.
+fn check_peer(w: &mut World, site: Site, target: Entity, eye: Entity, expected: Option<usize>) {
+    let scheduled = visits(w);
+    let ray = w.get::<RayHits>(eye).unwrap().first().map(|h| h.distance);
+    let shape = w.get::<ShapeHits>(eye).unwrap().first().map(|h| h.distance);
+    let centers = [xy(2.0625, 0.), xy(6.0625, 0.)];
+    let (ran, overlaps) = w
+        .run_system_once(move |mut m: MoveAndSlide| {
+            let mut ran = false;
+            let result = m.at_site(site, |m| {
+                ran = true;
+                centers.map(|center| {
+                    m.spatial_query
+                        .aabb_intersections_with_aabb(ColliderAabb::new(
+                            center,
+                            Vector::splat(0.03125),
+                        ))
+                })
+            });
+            (ran, result)
+        })
+        .unwrap();
+    let direct = visits(w);
+    let pose = w.get::<Position>(target).unwrap().0;
+    let tight = *w.get::<ColliderAabb>(target).unwrap();
+    let leaf = w.get::<EnlargedAabb>(target).unwrap().get();
+    let tree = &w.resource::<Sites>().spaces[1].trees.static_tree;
+    assert_eq!(
+        tree.get_proxy_aabb(key(w, target).id()),
+        Some(Aabb::from(leaf))
+    );
+    eprintln!(
+        "peer pose {pose:?} tight {tight:?} leaf {leaf:?} ray {ray:?} shape {shape:?} scheduled {scheduled:?} ran {ran} overlaps {overlaps:?} direct {direct:?}"
+    );
+    assert_eq!(pose, centers[expected.unwrap_or(1)]);
+    check_caster(w, eye, expected.map(|_| target));
+    if let Some(index) = expected {
+        let face = [2., 6.][index];
+        assert_eq!(ray, Some(face));
+        assert!((shape.unwrap() - (face - 0.125)).abs() < 0.0001);
+        assert_eq!((scheduled, direct), ([0, 8], [0, 8]));
+        assert!(ran);
+        let hits = overlaps.unwrap();
+        assert_eq!(hits[index], [target]);
+        assert!(hits[1 - index].is_empty());
+        assert!(tight.contains(&ColliderAabb::new(pose, Vector::splat(0.03125))));
+        assert!(leaf.contains(&tight));
+    } else {
+        assert_eq!((scheduled, direct), ([0, 0], [0, 0]));
+        assert!(!ran && overlaps.is_none());
+    }
+}
+
 #[test]
 fn site_routing_retained_candidate() {
     let (mut app, [a, b]) = step_app(true);
     let target = wall(app.world_mut(), a, 0., 0.125);
     let body = mover(app.world_mut(), a, -0.5);
+    let peer = wall(app.world_mut(), b, 2., 1.);
+    let eye = caster(app.world_mut(), b);
     let read = |app: &App| sample(app.world(), body, &[target, Entity::PLACEHOLDER]);
     for step in 1..=12 {
         if step == 6 || step == 8 {
             *app.world_mut().get_mut::<Collider>(target).unwrap() = slab(1.);
         }
+        visits(app.world());
         app.update();
     }
+    check_peer(app.world_mut(), b, peer, eye, Some(0));
+    let stored = bounds(app.world(), 1, peer);
     let before = read(&app);
     eprintln!("retained {before:?}");
     assert_eq!(before.edges, [(0, false)]);
@@ -1332,11 +1420,20 @@ fn site_routing_retained_candidate() {
     assert_eq!(before.absolute_total, 0.);
     let elapsed = app.world().resource::<Time<Physics>>().elapsed();
     app.world_mut().entity_mut(target).insert(b);
+    app.world_mut().get_mut::<Position>(peer).unwrap().0.x += 4.;
     app.update();
     assert_eq!(read(&app), before);
     assert_eq!(app.world().resource::<Time<Physics>>().elapsed(), elapsed);
+    assert_eq!(*app.world().get::<ColliderAabb>(peer).unwrap(), stored.0);
+    assert_eq!(
+        app.world().get::<EnlargedAabb>(peer).unwrap().get(),
+        stored.1
+    );
+    check_peer(app.world_mut(), b, peer, eye, None);
     app.world_mut().entity_mut(target).insert(a);
+    check_peer(app.world_mut(), b, peer, eye, None);
     app.update();
+    check_peer(app.world_mut(), b, peer, eye, Some(1));
     let [control, _] = impacts(false, &[0]);
     assert_eq!(before, control[11].state);
     assert_eq!(read(&app), control[12].state);
