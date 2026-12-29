@@ -27,10 +27,15 @@ fn step_app(routed: bool) -> (App, [Site; 2]) {
     app.insert_resource(routing::ClosedStep)
         .init_resource::<Refused>();
     let ids = if routed {
-        app.init_resource::<Sites>().configure_sets(
-            FixedPostUpdate,
-            PhysicsSystems::StepSimulation.run_if(routing::may_advance),
-        );
+        app.init_resource::<Sites>()
+            .add_systems(
+                FixedPostUpdate,
+                routing::close_spatial_reads.before(PhysicsSystems::StepSimulation),
+            )
+            .configure_sets(
+                FixedPostUpdate,
+                PhysicsSystems::StepSimulation.run_if(routing::may_advance),
+            );
         [0, 1].map(|i| {
             let root = app.world_mut().spawn_empty().id();
             app.world_mut().resource_mut::<Sites>().occupy(i, root)
