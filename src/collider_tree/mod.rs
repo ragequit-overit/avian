@@ -28,8 +28,10 @@ mod proxy_key;
 mod traverse;
 mod tree;
 mod update;
-#[cfg(all(test, feature = "default-collider"))]
-pub(crate) use update::site_admission::routing;
+#[cfg(any(feature = "parry-f32", feature = "parry-f64"))]
+pub use update::site_admission::{OwnedBy, Site, api::*};
+#[cfg(any(feature = "parry-f32", feature = "parry-f64"))]
+pub(crate) use update::site_admission::{Sites, routing};
 
 pub use diagnostics::ColliderTreeDiagnostics;
 pub use obvhs_ext::Bvh2Ext;
@@ -79,8 +81,14 @@ impl<C: AnyCollider> Plugin for ColliderTreePlugin<C> {
         }
 
         // Initialize resources.
-        app.init_resource::<ColliderTrees>()
-            .init_resource::<MovedProxies>();
+        app.init_resource::<MovedProxies>();
+        #[cfg(any(feature = "parry-f32", feature = "parry-f64"))]
+        let ordinary = !app.world().contains_resource::<Sites>();
+        #[cfg(not(any(feature = "parry-f32", feature = "parry-f64")))]
+        let ordinary = true;
+        if ordinary {
+            app.init_resource::<ColliderTrees>();
+        }
 
         // Configure system sets.
         app.configure_sets(

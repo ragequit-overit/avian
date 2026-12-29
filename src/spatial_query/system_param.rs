@@ -60,8 +60,7 @@ use parry::query::ShapeCastOptions;
 pub struct SpatialQuery<'w, 's> {
     colliders: Query<'w, 's, (&'static Position, &'static Rotation, &'static Collider)>,
     aabbs: Query<'w, 's, &'static ColliderAabb>,
-    collider_trees: Res<'w, ColliderTrees>,
-    #[cfg(test)]
+    collider_trees: Option<Res<'w, ColliderTrees>>,
     pub(crate) selection: Option<crate::collider_tree::routing::Selection<'w, 's>>,
     #[cfg(feature = "debug-plugin")]
     tracked_queries: Option<Res<'w, TrackedSpatialQueries>>,
@@ -70,9 +69,13 @@ pub struct SpatialQuery<'w, 's> {
 impl SpatialQuery<'_, '_> {
     #[inline]
     fn for_each_tree(&self, mut visit: impl FnMut(&crate::collider_tree::ColliderTree)) {
-        let trees = &*self.collider_trees;
-        #[cfg(test)]
-        let trees = self.selection.as_ref().map_or(trees, |route| route.trees());
+        let trees = match &self.selection {
+            Some(route) => route.trees(),
+            None => self
+                .collider_trees
+                .as_deref()
+                .expect("missing ColliderTrees"),
+        };
         for tree in trees.iter_trees() {
             #[cfg(test)]
             if let Some(route) = &self.selection {
@@ -82,20 +85,19 @@ impl SpatialQuery<'_, '_> {
         }
     }
 
-    #[inline]
-    pub(super) fn with_caster(&mut self, _entity: Entity, cast: impl FnOnce(&Self)) -> bool {
-        #[cfg(test)]
-        if let Some(route) = &mut self.selection
-            && !route.caster(_entity)
-        {
+    pub(super) fn with_caster(
+        &mut self,
+        status: Option<&crate::collider_tree::SiteCastStatus>,
+        cast: impl FnOnce(&Self),
+    ) -> bool {
+        if self.selection.is_none() {
+            cast(self);
+            return true;
+        }
+        let Some(Ok(site)) = status.map(|s| s.result()) else {
             return false;
-        }
-        cast(self);
-        #[cfg(test)]
-        if let Some(route) = &mut self.selection {
-            route.leave();
-        }
-        true
+        };
+        self.at_site(site, cast).is_ok()
     }
 
     /// Records a spatial query for debug rendering if tracking is enabled.

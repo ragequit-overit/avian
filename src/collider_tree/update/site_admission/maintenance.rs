@@ -5,14 +5,17 @@ use super::*;
 use crate::collider_tree::{MovedProxyList, optimization::optimize_tree_in_place};
 use bevy::tasks::{AsyncComputeTaskPool, Task, futures::check_ready};
 
-// The closed fixture allows 16 slots per tree, including holes. A binary
-// tree with one primitive per leaf needs at most 31 nodes and parents.
+// StableVec reuses holes before extending the high water mark. Bound
+// the next ID at admission, then check native retained tables at preflight.
+pub(super) const CAPACITY: usize = 8192;
+#[cfg(test)]
 pub(super) const SLOTS: usize = 16;
 
 // Conservative visible capacity envelope per owned snapshot/result. Allow
 // twice the logical size for Vec growth: BVH + two PLOC node buffers,
 // parents + three primitive tables, dense/sparse moves, Mortons and flags.
 // The transient candidate leaf list has at most SLOTS u32s in addition.
+#[cfg(test)]
 pub(super) const BUFFER_LIMIT: usize = 2
     * SLOTS
     * (6 * size_of::<obvhs::bvh2::node::Bvh2Node>()
@@ -21,15 +24,20 @@ pub(super) const BUFFER_LIMIT: usize = 2
         + size_of::<[u128; 2]>()
         + 2 * size_of::<bool>());
 
-pub(super) fn supported(trees: &ColliderTrees, checks: Option<&routing::Lookups>) -> bool {
+pub(super) fn supported(
+    trees: &ColliderTrees,
+    limit: usize,
+    #[cfg(test)] checks: Option<&routing::Lookups>,
+) -> bool {
     trees.iter_trees().all(|t| {
         let b = &t.bvh;
-        t.proxies.len() <= SLOTS
+        t.proxies.len() <= limit
             && t.proxies.iter().all(|(id, _)| {
+                #[cfg(test)]
                 if let Some(c) = checks {
                     c.leaves.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
                 }
-                id < SLOTS
+                id < limit
                     && b.primitives_to_nodes
                         .get(id)
                         .and_then(|&node| b.nodes.get(node as usize))
@@ -39,11 +47,11 @@ pub(super) fn supported(trees: &ColliderTrees, checks: Option<&routing::Lookups>
                                     == Some(&(id as u32))
                         })
             })
-            && b.nodes.len() < 2 * SLOTS
-            && b.parents.len() < 2 * SLOTS
-            && b.primitive_indices.len() <= SLOTS
-            && b.primitives_to_nodes.len() <= SLOTS
-            && b.primitive_indices_freelist.len() <= SLOTS
+            && b.nodes.len() < 2 * limit
+            && b.parents.len() < 2 * limit
+            && b.primitive_indices.len() <= limit
+            && b.primitives_to_nodes.len() <= limit
+            && b.primitive_indices_freelist.len() <= limit
     })
 }
 
@@ -54,7 +62,16 @@ pub(super) fn check_settings(settings: &ColliderTreeOptimization) {
             not(target_arch = "wasm32"),
             not(target_os = "unknown")
         )) && settings.use_compute_task
-            && !settings.optimize_in_place,
+            && !settings.optimize_in_place
+            && match settings.optimization_mode {
+                TreeOptimizationMode::Adaptive {
+                    reinsert_threshold,
+                    partial_rebuild_threshold,
+                } =>
+                    (0.0..=1.0).contains(&reinsert_threshold)
+                        && (reinsert_threshold..=1.0).contains(&partial_rebuild_threshold),
+                _ => true,
+            },
         "site maintenance requires native asynchronous snapshots"
     );
 }
@@ -83,7 +100,9 @@ pub(super) struct Input {
 
 impl Input {
     pub fn invalidate(&mut self) {
-        self.revision = self.revision.checked_add(1).unwrap();
+        // MAX is a terminal, non-publishable revision. Withdrawals are
+        // still possible so the occupancy can be retired.
+        self.revision = self.revision.saturating_add(1);
     }
 }
 
@@ -103,17 +122,25 @@ pub(super) struct Job {
 #[derive(Resource, Default)]
 pub(super) struct Jobs {
     pub slots: [[Option<Job>; 4]; 2],
+    #[cfg(test)]
     pub issued: usize,
+    #[cfg(test)]
     pub installed: usize,
+    #[cfg(test)]
     pub rejected: usize,
+    #[cfg(test)]
     pub peak: usize,
+    #[cfg(test)]
     pub peak_bytes: usize,
     // Sum of accessible buffer capacities on outputs polled this pass.
+    #[cfg(test)]
     pub delivered_bytes: usize,
     // Test delivery gate. Workers remain free to finish.
+    #[cfg(test)]
     pub hold: bool,
 }
 
+#[cfg(test)]
 impl Jobs {
     pub fn count(&self) -> usize {
         self.slots.iter().flatten().flatten().count()
@@ -123,6 +150,7 @@ impl Jobs {
 // Accessible retained buffers only. The backend's private reinsertion
 // vectors and executor storage are opaque. Each job starts with fresh
 // scratch, never a clone of a previously grown workspace.
+#[cfg(test)]
 pub(super) fn bytes(t: &ColliderTree) -> usize {
     fn storage<T>(v: &Vec<T>) -> usize {
         v.capacity() * size_of::<T>()
@@ -148,7 +176,7 @@ fn begin(
 ) {
     check_settings(&settings);
     for (i, space) in sites.spaces.iter_mut().enumerate() {
-        assert!(supported(&space.trees, None));
+        let Some(site) = space.id else { continue };
         for kind in Kind::ALL {
             let k = kind as usize;
             let tree = space.trees.tree_for_type(kind);
@@ -156,7 +184,7 @@ fn begin(
             for &id in tree.moved_proxies.iter() {
                 input.dirty.push(id);
             }
-            if jobs.slots[i][k].is_some() || tree.proxies.is_empty() {
+            if input.revision == u64::MAX || jobs.slots[i][k].is_some() || tree.proxies.is_empty() {
                 continue;
             }
             let ratio = input.dirty.len() as f32 / tree.proxies.len() as f32;
@@ -165,7 +193,7 @@ fn begin(
                 continue;
             }
             let ticket = Ticket {
-                site: space.id.unwrap(),
+                site,
                 kind,
                 revision: input.revision,
                 mode,
@@ -175,24 +203,34 @@ fn begin(
                 moved_proxies: input.dirty.clone(),
                 ..default()
             };
-            jobs.peak_bytes = jobs.peak_bytes.max(bytes(&snapshot));
-            assert!(jobs.peak_bytes <= BUFFER_LIMIT);
+            #[cfg(test)]
+            {
+                jobs.peak_bytes = jobs.peak_bytes.max(bytes(&snapshot));
+                assert!(jobs.peak_bytes <= BUFFER_LIMIT * (CAPACITY / SLOTS));
+            }
             let task = AsyncComputeTaskPool::get().spawn(async move {
                 optimize_tree_in_place(&mut snapshot, mode);
-                assert!(bytes(&snapshot) <= BUFFER_LIMIT);
+                #[cfg(test)]
+                assert!(bytes(&snapshot) <= BUFFER_LIMIT * (CAPACITY / SLOTS));
                 snapshot
             });
             jobs.slots[i][k] = Some(Job { ticket, task });
-            jobs.issued += 1;
-            jobs.peak = jobs.peak.max(jobs.count());
+            #[cfg(test)]
+            {
+                jobs.issued += 1;
+                jobs.peak = jobs.peak.max(jobs.count());
+            }
         }
     }
 }
 
 fn finish(mut sites: ResMut<Sites>, mut jobs: ResMut<Jobs>) {
-    jobs.delivered_bytes = 0;
-    if jobs.hold {
-        return;
+    #[cfg(test)]
+    {
+        jobs.delivered_bytes = 0;
+        if jobs.hold {
+            return;
+        }
     }
     for (i, space) in sites.spaces.iter_mut().enumerate() {
         for kind in Kind::ALL {
@@ -204,24 +242,33 @@ fn finish(mut sites: ResMut<Sites>, mut jobs: ResMut<Jobs>) {
                 continue;
             };
             *slot = None;
-            assert!(output.proxies.is_empty());
-            let retained = bytes(&output);
-            jobs.delivered_bytes += retained;
-            jobs.peak_bytes = jobs.peak_bytes.max(retained);
+            #[cfg(test)]
+            {
+                assert!(output.proxies.is_empty());
+                let retained = bytes(&output);
+                jobs.delivered_bytes += retained;
+                jobs.peak_bytes = jobs.peak_bytes.max(retained);
+            }
             let input = &mut space.inputs[k];
             if Some(ticket.site) != space.id
                 || ticket.kind != kind
                 || input.revision != ticket.revision
                 || *output.moved_proxies != *input.dirty
             {
-                jobs.rejected += 1;
+                #[cfg(test)]
+                {
+                    jobs.rejected += 1;
+                }
                 continue;
             }
             let tree = space.trees.tree_for_type_mut(kind);
             tree.bvh = output.bvh;
             tree.workspace = output.workspace;
             input.dirty.clear();
-            jobs.installed += 1;
+            #[cfg(test)]
+            {
+                jobs.installed += 1;
+            }
         }
     }
 }

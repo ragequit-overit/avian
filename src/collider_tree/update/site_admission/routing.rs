@@ -1,17 +1,22 @@
-//! Closed test composition. Check all retained slots on entry, including
+//! Check retained slots at the shared step boundary, including
 //! stationary targets. An invalid target must not turn a sweep into a miss.
 use super::*;
+#[cfg(test)]
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 // Optional passive probes at the validation sites. Traversal has its
 // own counter in Space, after selection has succeeded.
+#[cfg(test)]
 #[derive(Resource, Default)]
 pub(super) struct Checks {
+    pub selections: AtomicUsize,
+    pub casters: AtomicUsize,
     pub complete: AtomicUsize,
     pub participants: AtomicUsize,
     pub spaces: [Lookups; 2],
 }
 
+#[cfg(test)]
 #[derive(Default)]
 pub(super) struct Lookups {
     pub bindings: AtomicUsize,
@@ -19,11 +24,13 @@ pub(super) struct Lookups {
     pub leaves: AtomicUsize,
 }
 
+#[cfg(test)]
 #[derive(Resource)]
 pub(crate) struct ClosedStep;
 
 #[derive(SystemParam)]
 struct Authority<'w, 's> {
+    #[cfg(test)]
     checks: Option<Res<'w, Checks>>,
     bindings: Bindings<'w, 's>,
     enabled: Query<'w, 's, Entity>,
@@ -34,7 +41,7 @@ struct Authority<'w, 's> {
         (With<Collider>, Without<ColliderDisabled>),
     >,
     attached: Query<'w, 's, (Entity, &'static RigidBodyColliders), With<RigidBody>>,
-    has_collider: Query<'w, 's, (), With<Collider>>,
+    body_entities: Query<'w, 's, Entity, With<RigidBody>>,
     bodies: Query<'w, 's, (&'static RigidBody, Has<RigidBodyDisabled>)>,
     colliders: Query<
         'w,
@@ -51,6 +58,7 @@ struct Authority<'w, 's> {
 }
 
 impl Authority<'_, '_> {
+    #[cfg(test)]
     fn lookups(&self, sites: &Sites, space: &Space) -> Option<&Lookups> {
         let checks = self.checks.as_ref()?;
         let i = sites
@@ -63,58 +71,71 @@ impl Authority<'_, '_> {
 
     // Automatic CCD can move an unpaired body. Check enabled participants
     // too, even if publication failed before obtaining a native key.
-    fn links(&self, sites: &Sites, scope: Option<Site>) -> bool {
-        // Coverage needs ECS metadata even for entities missing from
-        // admissions. A retained peer may also have been retagged into
-        // the requested space. Never dereference its key here.
-        self.participants.iter().all(|(e, attachment)| {
+    fn links(&self, sites: &Sites) -> Result<(), SiteError> {
+        for body in &self.body_entities {
+            let Ok((Some(site), None, _, _)) = self.bindings.get(body) else {
+                return Err(SiteError::Binding(body));
+            };
+            if !sites.owns(*site) || sites.bodies.get(&body) != Some(site) {
+                return Err(SiteError::Binding(body));
+            }
+        }
+        // The native relationship list is unique. Check forward edges,
+        // reverse edges and their counts in linear time, even for compounds.
+        let mut forward = 0;
+        for (e, attachment) in &self.participants {
+            #[cfg(test)]
             if let Some(checks) = &self.checks {
                 checks.participants.fetch_add(1, Ordering::Relaxed);
             }
             let Some(a) = sites.live.get(&e) else {
-                return false;
+                return Err(match sites.error {
+                    Some(SiteError::Capacity(id)) if id == e => SiteError::Capacity(id),
+                    _ => SiteError::Binding(e),
+                });
             };
-            if scope.is_some_and(|site| a.site != site) {
-                return resolve(&self.bindings, e, a.key, Membership::Current) == Some(*a);
-            }
-            if !sites.spaces.iter().any(|s| s.id == Some(a.site)) {
-                return false;
-            }
-            match attachment {
-                Some(c) => {
-                    c.body == a.owner
-                        && self
-                            .attached
-                            .get(c.body)
-                            .is_ok_and(|(_, list)| list.contains(&e))
-                }
-                // A body with its own enabled shape requires the self
-                // relationship, even if the last reverse list just vanished.
-                None => !self.bodies.contains(e),
-            }
-        }) && self.attached.iter().all(|(owner, list)| {
-            if let Some(site) = scope
-                && self.bindings.get(owner).unwrap().0 != Some(&site)
+            if !sites.owns(a.site)
+                || resolve(&self.bindings, e, a.key, Membership::Current) != Some(*a)
             {
-                return true;
+                return Err(SiteError::Binding(e));
             }
-            list.iter().all(|e| {
-                self.participants
-                    .get(e)
-                    .map_or(true, |(_, c)| c.is_some_and(|c| c.body == owner))
-            })
-        })
+            if let Some(c) = attachment {
+                if c.body != a.owner || !self.attached.contains(c.body) {
+                    return Err(SiteError::Binding(e));
+                }
+                forward += 1;
+            } else if self.bodies.contains(e) {
+                return Err(SiteError::Binding(e));
+            }
+        }
+        let mut reverse = 0;
+        for (owner, list) in &self.attached {
+            for e in list.iter() {
+                if let Ok((_, attachment)) = self.participants.get(e) {
+                    if !attachment.is_some_and(|c| c.body == owner) {
+                        return Err(SiteError::Binding(e));
+                    }
+                    reverse += 1;
+                }
+            }
+        }
+        if forward != reverse {
+            return Err(SiteError::Attachment);
+        }
+        Ok(())
     }
 
     fn valid(&self, sites: &Sites, space: &Space) -> bool {
-        let Some(site) = space.id else { return false };
+        let Some(site) = space.id else { return true };
         // The live admissions and native slots must agree in both
         // directions, including keys still pending from the solver.
+        #[cfg(test)]
         let checks = self.lookups(sites, space);
         let mut residents = 0;
         self.enabled.contains(site.root)
             && sites.live.values().filter(|a| a.site == site).all(|a| {
                 residents += 1;
+                #[cfg(test)]
                 if let Some(c) = checks {
                     c.bindings.fetch_add(1, Ordering::Relaxed);
                 }
@@ -129,6 +150,7 @@ impl Authority<'_, '_> {
                 {
                     return false;
                 }
+                #[cfg(test)]
                 if let Some(c) = checks {
                     c.slots.fetch_add(1, Ordering::Relaxed);
                 }
@@ -157,6 +179,7 @@ impl Authority<'_, '_> {
                     .map(|t| t.proxies.len())
                     .sum::<usize>()
             && space.moves.proxies().iter().all(|&key| {
+                #[cfg(test)]
                 if let Some(c) = checks {
                     c.slots.fetch_add(1, Ordering::Relaxed);
                 }
@@ -184,7 +207,9 @@ impl Recovery<'_, '_> {
 
 #[derive(SystemParam)]
 pub struct Writes<'w, 's> {
+    marker: PhantomData<&'s ()>,
     sites: ResMut<'w, Sites>,
+    #[cfg(test)]
     authority: Authority<'w, 's>,
 }
 
@@ -196,14 +221,17 @@ pub(crate) struct Batch<'a> {
 impl<'w> Writes<'w, '_> {
     pub(crate) fn begin(self, after_collection: bool) -> Batch<'w> {
         let sites = self.sites.into_inner();
-        let ready = sites
-            .spaces
-            .each_ref()
-            .map(|space| self.authority.valid(sites, space) && !(after_collection && space.retry));
+        let ready = sites.spaces.each_ref().map(|space| {
+            #[cfg(test)]
+            if !sites.installed && !self.authority.valid(sites, space) {
+                return false;
+            }
+            space.id.is_some() && !(after_collection && space.retry)
+        });
         for (space, valid) in sites.spaces.iter_mut().zip(ready) {
             // A refused step still advances LastPhysicsTick. Refresh all
             // bounds in this space on its next valid pre-step pass.
-            space.retry |= !valid;
+            space.retry |= !valid && space.id.is_some();
         }
         Batch { sites, ready }
     }
@@ -253,216 +281,320 @@ impl Batch<'_> {
                     }
                 }
                 s.retry = false;
+                s.published = true;
             }
         }
     }
 }
 
-#[derive(SystemParam)]
-pub(crate) struct Reads<'w, 's> {
-    sites: Res<'w, Sites>,
-    authority: Authority<'w, 's>,
-    maintenance: Option<Res<'w, maintenance::Jobs>>,
-}
-
-impl Reads<'_, '_> {
-    fn ready(&self, space: &Space) -> bool {
-        !space.retry && self.authority.valid(&self.sites, space)
-    }
-
-    fn searchable(&self, space: &Space) -> bool {
-        self.ready(space)
-            && maintenance::supported(&space.trees, self.authority.lookups(&self.sites, space))
-    }
-
-    fn complete(&self) -> bool {
-        if let Some(checks) = &self.authority.checks {
-            checks.complete.fetch_add(1, Ordering::Relaxed);
-        }
-        self.authority.links(&self.sites, None)
-            && self.sites.spaces.iter().all(|s| self.searchable(s))
-    }
-
-    pub(crate) fn sweep(&self, body: Entity, list: &RigidBodyColliders) -> Option<&ColliderTrees> {
-        // A colliderless body (including all-disabled children) has no sweep.
-        let collider = list
+impl Sites {
+    pub(crate) fn sweep(&self, body: Entity) -> Option<&ColliderTrees> {
+        let (site, _) = self.owners.get(&body)?;
+        self.spaces
             .iter()
-            .find(|&e| self.authority.participants.contains(e))?;
-        let a = self.sites.live.get(&collider).expect("unadmitted sweep");
-        assert_eq!(a.owner, body);
-        let space = self
-            .sites
-            .spaces
-            .iter()
-            .find(|s| s.id == Some(a.site))
-            .unwrap();
-        Some(&space.trees)
+            .find(|s| s.id == Some(*site))
+            .map(|s| &s.trees)
     }
 
-    // Cross-check the actual tree reference against the body's current
-    // binding, independently of the collider used to select it. This also
-    // observes empty traversals where there will be no proxy callback.
+    #[cfg(test)]
     pub(crate) fn check_entry(&self, body: Entity, tree: &ColliderTree) {
-        let (Some(site), None, _, true) = self.authority.bindings.get(body).unwrap() else {
-            panic!("missing sweep owner");
-        };
-        assert!(
-            self.sites.spaces.iter().any(
-                |s| s.id == Some(*site) && s.trees.iter_trees().any(|t| core::ptr::eq(t, tree))
-            )
-        );
-    }
-
-    pub(crate) fn check_sweeps(&self) {
-        assert!(self.maintenance.is_some() && !self.sites.awaiting_refit && self.complete());
+        let site = self.bodies[&body];
+        assert!(self.spaces.iter().any(|s| s.id == Some(site)
+            && s.trees.iter_trees().any(|t| core::ptr::eq(t,tree))));
     }
 
     pub(crate) fn collect(&self, mut f: impl FnMut(&ColliderTrees, &MovedProxies)) {
-        for space in &self.sites.spaces {
-            if self.ready(space) {
-                f(&space.trees, &space.moves);
+        for s in &self.spaces {
+            if s.id.is_some() && !s.retry {
+                f(&s.trees, &s.moves);
             }
         }
     }
 }
 
-// Run outside the guarded set so a refused step leaves spatial reads
-// closed even if the binding is repaired before the next native refit.
-pub(super) fn close_spatial_reads(mut sites: ResMut<Sites>) {
-    sites.awaiting_refit = true;
+use crate::dynamics::joints::{EntityConstraint, joint_graph::JointGraph};
+type EnabledJoints<'w, 's, T> = Query<'w, 's, (Entity, &'static T), Without<JointDisabled>>;
+
+#[derive(SystemParam)]
+pub(super) struct Preflight<'w, 's> {
+    authority: Authority<'w, 's>,
+    graph: Res<'w, ContactGraph>,
+    joints: Res<'w, JointGraph>,
+    fixed: EnabledJoints<'w, 's, FixedJoint>,
+    distance: EnabledJoints<'w, 's, DistanceJoint>,
+    prismatic: EnabledJoints<'w, 's, PrismaticJoint>,
+    revolute: EnabledJoints<'w, 's, RevoluteJoint>,
+    #[cfg(feature = "3d")]
+    spherical: EnabledJoints<'w, 's, SphericalJoint>,
+    settings: Option<Res<'w, ColliderTreeOptimization>>,
+    maintenance: Option<Res<'w, maintenance::Jobs>>,
 }
 
-// Collection cannot withdraw an existing candidate from the shared
-// narrow phase. Refuse entry before advancing physics time if any retained
-// pair belongs to a space that cannot be serviced. Unpaired spaces may
-// still be withheld locally by the update and collection systems.
-pub(super) fn may_advance(
-    mut reads: Reads,
-    graph: Res<ContactGraph>,
-    settings: Option<Res<ColliderTreeOptimization>>,
-) -> bool {
-    // Run conditions must stay read-only even with validation probes installed.
-    // Drop only this invocation's handle before either validation path.
-    reads.authority.checks = None;
-    if reads.maintenance.is_some() {
-        maintenance::check_settings(&settings.unwrap());
-        if !reads.complete() {
-            return false;
+impl Preflight<'_, '_> {
+    fn check(&self, sites: &Sites) -> Result<(), SiteError> {
+        let auth = &self.authority;
+        if self.maintenance.is_some() {
+            maintenance::check_settings(self.settings.as_deref().unwrap());
+            #[cfg(test)]
+            if let Some(checks) = &auth.checks {
+                checks.complete.fetch_add(1, Ordering::Relaxed);
+            }
+            auth.links(sites)?;
+            for space in &sites.spaces {
+                let Some(site) = space.id else { continue };
+                if space
+                    .inputs
+                    .iter()
+                    .any(|input| input.revision >= u64::MAX - 1)
+                {
+                    return Err(SiteError::Exhausted);
+                }
+                if !auth.enabled.contains(site.root) {
+                    return Err(SiteError::InvalidRoot);
+                }
+                if !auth.valid(sites, space)
+                    || !maintenance::supported(
+                        &space.trees,
+                        sites.limit(),
+                        #[cfg(test)]
+                        auth.lookups(sites, space),
+                    )
+                {
+                    return Err(SiteError::Publication(site));
+                }
+            }
+            // The graph refresh runs in First, after this gate. Inspect both
+            // retained edges and the actual enabled constraint components.
+            let agree = |[a, b]: [Entity; 2]| {
+                auth.bodies.contains(a)
+                    && auth.bodies.contains(b)
+                    && sites
+                        .bodies
+                        .get(&a)
+                        .is_some_and(|s| sites.bodies.get(&b) == Some(s))
+            };
+            let mut checked = 0;
+            macro_rules! check_joints {
+                ($field:ident) => {
+                    for (e, joint) in &self.$field {
+                        checked += 1;
+                        let endpoints = joint.entities();
+                        if !agree(endpoints)
+                            || !self.joints.bodies_of(e).is_some_and(|old| {
+                                agree(old)
+                                    && sites.bodies.get(&old[0]) == sites.bodies.get(&endpoints[0])
+                            })
+                        {
+                            return Err(SiteError::Joint(e));
+                        }
+                    }
+                };
+            }
+            check_joints!(fixed);
+            check_joints!(distance);
+            check_joints!(prismatic);
+            check_joints!(revolute);
+            #[cfg(feature = "3d")]
+            check_joints!(spherical);
+            // Reject unrecognized constraint types and orphaned graph entries.
+            if checked != self.joints.graph().edge_count() {
+                return Err(SiteError::Attachment);
+            }
+        } else if sites.installed {
+            return Err(SiteError::Unavailable);
+        }
+        #[cfg(test)]
+        let mut paired = [false; 2];
+        for pair in self
+            .graph
+            .active_pairs()
+            .iter()
+            .chain(self.graph.sleeping_pairs())
+        {
+            let (Some(a), Some(b)) = (
+                sites.live.get(&pair.collider1),
+                sites.live.get(&pair.collider2),
+            ) else {
+                return Err(SiteError::Contact);
+            };
+            let Some(_i) = sites.spaces.iter().position(|s| s.id == Some(a.site)) else {
+                return Err(SiteError::Contact);
+            };
+            if a.site != b.site
+                || pair
+                    .body1
+                    .is_some_and(|e| e != a.owner || sites.bodies.get(&e) != Some(&a.site))
+                || pair
+                    .body2
+                    .is_some_and(|e| e != b.owner || sites.bodies.get(&e) != Some(&b.site))
+            {
+                return Err(SiteError::Contact);
+            }
+            #[cfg(test)]
+            {
+                paired[_i] = true;
+            }
+        }
+        #[cfg(test)]
+        if self.maintenance.is_none()
+            && sites
+                .spaces
+                .iter()
+                .zip(paired)
+                .any(|(space, paired)| paired && !auth.valid(sites, space))
+        {
+            return Err(SiteError::Contact);
+        }
+        Ok(())
+    }
+}
+
+// Publish refusal outside the read-only condition, before physics time advances.
+pub(super) fn close_spatial_reads(mut sites: ResMut<Sites>, validation: Preflight) {
+    sites.awaiting_refit = true;
+    sites.error = validation.check(&sites).err();
+    sites.validated = sites.error.is_none();
+    if sites.error.is_some() {
+        for s in &mut sites.spaces {
+            s.retry = s.id.is_some();
         }
     }
-    let sites = &reads.sites;
-    let mut paired = [false; 2];
-    for pair in graph.active_pairs().iter().chain(graph.sleeping_pairs()) {
-        let (Some(a), Some(b)) = (
-            sites.live.get(&pair.collider1),
-            sites.live.get(&pair.collider2),
-        ) else {
-            return false;
-        };
-        let Some(index) = sites.spaces.iter().position(|s| s.id == Some(a.site)) else {
-            return false;
-        };
-        if a.site != b.site {
-            return false;
-        }
-        paired[index] = true;
-    }
-    sites
-        .spaces
-        .iter()
-        .zip(paired)
-        .all(|(space, paired)| !paired || reads.ready(space))
+}
+
+pub(super) fn may_advance(sites: Res<Sites>) -> bool {
+    sites.validated && sites.error.is_none()
 }
 
 #[derive(SystemParam)]
 pub(crate) struct Selection<'w, 's> {
-    reads: Reads<'w, 's>,
-    selected: Local<'s, Option<Site>>,
+    sites: Res<'w, Sites>,
+    index: Local<'s, Option<usize>>,
+    #[cfg(test)]
+    checks: Option<Res<'w, Checks>>,
 }
 
 impl Selection<'_, '_> {
-    fn enter(&mut self, site: Site) -> bool {
-        *self.selected = None;
-        let reads = &self.reads;
-        if reads.sites.awaiting_refit {
-            return false;
+    pub(crate) fn enter(&mut self, site: Site) -> Result<(), SiteError> {
+        #[cfg(test)]
+        if let Some(c) = &self.checks {
+            c.selections.fetch_add(1, Ordering::Relaxed);
         }
-        let Some(space) = reads.sites.spaces.iter().find(|s| s.id == Some(site)) else {
-            return false;
-        };
-        let ready = if reads.maintenance.is_some() {
-            reads.authority.links(&reads.sites, Some(site)) && reads.searchable(space)
-        } else {
-            reads.ready(space)
-        };
-        *self.selected = ready.then_some(site);
-        ready
-    }
-
-    pub(crate) fn caster(&mut self, entity: Entity) -> bool {
-        *self.selected = None;
-        let reads = &self.reads;
-        let key = reads
-            .sites
-            .live
-            .get(&entity)
-            .map_or(Key::PLACEHOLDER, |a| a.key);
-        let Some(a) = resolve(&reads.authority.bindings, entity, key, Membership::Current) else {
-            return false;
-        };
-        if (key == Key::PLACEHOLDER && reads.authority.has_collider.contains(entity))
-            || !reads.authority.enabled.contains(a.owner)
-            || !reads.sites.owner_agrees(&a)
-            || reads.sites.live.get(&entity).is_some_and(|old| old != &a)
-        {
-            return false;
-        }
-        self.enter(a.site)
+        let i = self.sites.published(site)?;
+        *self.index = Some(i);
+        Ok(())
     }
 
     pub(crate) fn leave(&mut self) {
-        *self.selected = None;
+        *self.index = None;
+    }
+
+    fn space(&self) -> &Space {
+        &self.sites.spaces[self
+            .index
+            .expect("unqualified spatial query in a routed step")]
     }
 
     pub(crate) fn trees(&self) -> &ColliderTrees {
-        let site = self
-            .selected
-            .expect("unqualified spatial query in a routed step");
-        let space = self
-            .reads
-            .sites
-            .spaces
-            .iter()
-            .find(|s| s.id == Some(site))
-            .unwrap();
-        &space.trees
+        &self.space().trees
     }
 
+    #[cfg(test)]
     pub(crate) fn visit(&self, tree: &ColliderTree) {
-        let space = self
-            .reads
-            .sites
-            .spaces
-            .iter()
-            .find(|s| s.id == *self.selected)
-            .unwrap();
+        let space = self.space();
         assert!(space.trees.iter_trees().any(|t| core::ptr::eq(t, tree)));
         space.visits.fetch_add(1, Ordering::Relaxed);
     }
-}
 
-// Scope the selection to the complete operation, including every nested
-// depenetration and slide query. Refusal is distinct from an empty result.
-impl MoveAndSlide<'_, '_> {
-    pub(super) fn at_site<T>(&mut self, site: Site, run: impl FnOnce(&Self) -> T) -> Option<T> {
-        if !self.spatial_query.selection.as_mut()?.enter(site) {
+    pub(crate) fn proxy(&self, entity: Entity) -> Option<(Key, &ColliderTreeProxy, Aabb)> {
+        let space = self.space();
+        let a = self.sites.live.get(&entity)?;
+        if Some(a.site) != space.id {
             return None;
         }
-        let result = run(self);
-        self.spatial_query.selection.as_mut().unwrap().leave();
-        Some(result)
+        let tree = space.trees.tree_for_type(a.key.tree_type());
+        let p = tree
+            .get_proxy(a.key.id())
+            .filter(|p| p.collider == entity)?;
+        Some((a.key, p, tree.get_proxy_aabb(a.key.id())?))
     }
 }
 
+#[cfg(test)]
 #[derive(Resource, Default)]
 pub(crate) struct Sweeps(pub Vec<(Entity, [usize; 4], Option<(Entity, Entity)>, f32)>);
+
+// The exclusive borrow cannot escape the callback. Reset even on unwind.
+struct Scope<'a, T>(&'a mut T, fn(&mut T));
+impl<T> Drop for Scope<'_, T> {
+    fn drop(&mut self) {
+        (self.1)(self.0);
+    }
+}
+
+impl MoveAndSlide<'_, '_> {
+    /// Runs a complete slide, including nested spatial requests, in one site.
+    pub fn at_site<T>(&mut self, site: Site, run: impl FnOnce(&Self) -> T) -> Result<T, SiteError> {
+        self.spatial_query
+            .selection
+            .as_mut()
+            .ok_or(SiteError::Unavailable)?
+            .enter(site)?;
+        let scoped = Scope(self, |m| {
+            m.spatial_query.selection.as_mut().unwrap().leave()
+        });
+        Ok(run(scoped.0))
+    }
+}
+
+impl SpatialQuery<'_, '_> {
+    /// Borrows this query for one published site. The callback only runs
+    /// when service is available. A local miss is returned inside Ok.
+    pub fn at_site<T>(&mut self, site: Site, run: impl FnOnce(&Self) -> T) -> Result<T, SiteError> {
+        self.selection
+            .as_mut()
+            .ok_or(SiteError::Unavailable)?
+            .enter(site)?;
+        let scoped = Scope(self, |q| q.selection.as_mut().unwrap().leave());
+        Ok(run(scoped.0))
+    }
+
+    /// Inside [Self::at_site], looks up a full entity and its enclosing
+    /// native leaf. A local key alone never authorizes a lookup.
+    /// Panics outside a qualified callback.
+    pub fn site_proxy(&self, entity: Entity) -> Option<(Key, &ColliderTreeProxy, Aabb)> {
+        self.selection
+            .as_ref()
+            .expect("site mode required")
+            .proxy(entity)
+    }
+
+    /// Inside [Self::at_site], traverses native local trees, shrinking the
+    /// distance limit after each hit. The callback receives the local key,
+    /// proxy and current limit. Return infinity for a rejected proxy.
+    /// Panics outside a qualified callback.
+    pub fn site_ray_closest(
+        &self,
+        ray: Ray,
+        mut limit: f32,
+        mut test: impl FnMut(Key, &ColliderTreeProxy, f32) -> f32,
+    ) -> Option<(Key, f32)> {
+        let route = self.selection.as_ref().expect("site mode required");
+        let mut closest = None;
+        for kind in Kind::ALL {
+            let tree = route.trees().tree_for_type(kind);
+            #[cfg(test)]
+            route.visit(tree);
+            if let Some((id, d)) = tree.ray_traverse_closest(ray, limit, |id| {
+                let d = test(Key::new(id, kind), tree.get_proxy(id).unwrap(), limit);
+                if d < limit {
+                    limit = d;
+                }
+                d
+            }) {
+                limit = d;
+                closest = Some((Key::new(id, kind), d));
+            }
+        }
+        closest
+    }
+}

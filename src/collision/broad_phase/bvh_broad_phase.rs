@@ -49,10 +49,10 @@ where
 }
 
 fn collect_collision_pairs<H: CollisionHooks>(
-    trees: ResMut<ColliderTrees>,
+    trees: Option<ResMut<ColliderTrees>>,
     moved_proxies: Res<MovedProxies>,
-    #[cfg(all(test, feature = "default-collider"))] routed: Option<
-        crate::collider_tree::routing::Reads,
+    #[cfg(any(feature = "parry-f32", feature = "parry-f64"))] routed: Option<
+        Res<crate::collider_tree::Sites>,
     >,
     hooks: StaticSystemParam<H>,
     par_commands: ParallelCommands,
@@ -75,13 +75,13 @@ fn collect_collision_pairs<H: CollisionHooks>(
             &joint_graph,
         );
     };
-    #[cfg(all(test, feature = "default-collider"))]
+    #[cfg(any(feature = "parry-f32", feature = "parry-f64"))]
     if let Some(sites) = routed {
         sites.collect(collect);
         diagnostics.broad_phase += start.elapsed();
         return;
     }
-    collect(&trees, &moved_proxies);
+    collect(&trees.unwrap(), &moved_proxies);
     diagnostics.broad_phase += start.elapsed();
 }
 

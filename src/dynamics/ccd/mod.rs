@@ -601,8 +601,8 @@ fn solve_continuous(
     >,
     ccd_query: Query<CcdBodyQuery>,
     mut bodies: ResMut<SolverBodies>,
-    trees: Res<ColliderTrees>,
-    #[cfg(test)] routed: Option<crate::collider_tree::routing::Reads>,
+    trees: Option<Res<ColliderTrees>>,
+    routed: Option<Res<crate::collider_tree::Sites>>,
     #[cfg(test)] mut trace: Option<ResMut<crate::collider_tree::routing::Sweeps>>,
     mut contact_graph: ResMut<ContactGraph>,
     time: Res<Time>,
@@ -635,11 +635,6 @@ fn solve_continuous(
     // Per-thread time-of-impact fractions (in `[0, 1]`) for each fast body. A fraction of `1.0`
     // means the body is fast but no impact was found.
     let thread_local_results: ThreadLocal<RefCell<Vec<CcdResult>>> = ThreadLocal::new();
-
-    #[cfg(test)]
-    if let Some(route) = &routed {
-        route.check_sweeps();
-    }
 
     // First, detect fast bodies and compute their time of impact,
     // collecting the results into `thread_local_results`.
@@ -700,14 +695,13 @@ fn solve_continuous(
             return;
         }
 
-        #[cfg(test)]
         let trees = if let Some(route) = &routed {
-            let Some(local) = route.sweep(fast.entity, fast.colliders) else {
+            let Some(local) = route.sweep(fast.entity) else {
                 return;
             };
             local
         } else {
-            &*trees
+            trees.as_deref().unwrap()
         };
         #[cfg(test)]
         let mut entries = [0; 4];

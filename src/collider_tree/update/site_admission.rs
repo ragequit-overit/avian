@@ -1,4 +1,6 @@
-//! Private observer composition, also used by the closed scheduled tests.
+//! Site-local lifecycle storage shared by the public plugin and observer tests.
+pub mod api;
+use api::SiteError;
 pub(in crate::collider_tree) mod maintenance;
 pub(crate) mod routing;
 use super::*;
@@ -8,23 +10,28 @@ use ColliderTreeType as Kind;
 
 #[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
 #[component(immutable)]
-pub(super) struct Site {
+/// Opaque, world-local occupancy. Insert in the creating bundle of each direct participant.
+pub struct Site {
+    world: Option<bevy::ecs::world::WorldId>,
     root: Entity,
     generation: u64,
 }
 
 #[derive(Component)]
 #[component(immutable)]
-pub(super) struct OwnedBy(Entity);
+/// One explicit hop from a collider or caster to its directly bound body.
+pub struct OwnedBy(pub Entity);
 
 #[derive(Default)]
 struct Space {
+    published: bool,
     id: Option<Site>,
     trees: ColliderTrees,
     moves: MovedProxies,
     scratch: EnlargedProxies,
     retry: bool,
     inputs: [maintenance::Input; 4],
+    #[cfg(test)]
     visits: core::sync::atomic::AtomicUsize,
 }
 
@@ -37,13 +44,26 @@ struct Admission {
 }
 
 #[derive(Resource, Default)]
-pub(super) struct Sites {
+pub(crate) struct Sites {
+    world: Option<bevy::ecs::world::WorldId>,
+    installed: bool,
+    validated: bool,
+    error: Option<SiteError>,
+    // Index of retained admissions by owner. No reverse scan on insertion or casting.
+    owners: HashMap<Entity, (Site, usize)>,
+    // Retain the original binding even for colliderless joint endpoints.
+    bodies: HashMap<Entity, Site>,
+    #[cfg(test)]
+    limit: Option<usize>,
     awaiting_refit: bool,
     spaces: [Space; 2],
     generation: u64,
     live: HashMap<Entity, Admission>,
+    #[cfg(test)]
     writes: Vec<Admission>,
+    #[cfg(test)]
     metadata_writes: usize,
+    #[cfg(test)]
     refusals: Vec<Entity>,
 }
 
@@ -105,10 +125,27 @@ fn resolve(
 impl Sites {
     // A retag does not move the owner's existing self or child proxies.
     fn owner_agrees(&self, request: &Admission) -> bool {
-        !self
-            .live
-            .values()
-            .any(|old| old.owner == request.owner && old.site != request.site)
+        self.owners
+            .get(&request.owner)
+            .is_none_or(|(site, _)| *site == request.site)
+            && self
+                .bodies
+                .get(&request.owner)
+                .is_none_or(|site| *site == request.site)
+    }
+
+    fn limit(&self) -> usize {
+        #[cfg(test)]
+        if let Some(n) = self.limit {
+            return n;
+        }
+        maintenance::CAPACITY
+    }
+
+    fn refuse(&mut self, entity: Entity) {
+        #[cfg(test)]
+        self.refusals.push(entity);
+        self.error = Some(SiteError::Binding(entity));
     }
 
     fn occupy(&mut self, index: usize, root: Entity) -> Site {
@@ -116,6 +153,7 @@ impl Sites {
         assert!(space.trees.iter_trees().all(|t| t.proxies.is_empty()));
         self.generation = self.generation.checked_add(1).unwrap();
         let site = Site {
+            world: self.world,
             root,
             generation: self.generation,
         };
@@ -148,7 +186,12 @@ impl Sites {
         {
             return Some((i, a));
         }
-        self.refusals.push(entity);
+        if request.is_some_and(|a| !self.owns(a.site)) {
+            #[cfg(test)]
+            self.refusals.push(entity);
+        } else {
+            self.refuse(entity);
+        }
         None
     }
 
@@ -160,12 +203,16 @@ impl Sites {
         let (i, mut admission) = self.validate(entity, request)?;
         let space = &mut self.spaces[i];
         let live = &mut self.live;
+        let owners = &mut self.owners;
+        #[cfg(test)]
         let writes = &mut self.writes;
         let inputs = &mut space.inputs;
         Some(Writer {
             trees: &mut space.trees,
             moves: &mut space.moves,
-            record: move |key, trees: &ColliderTrees, moves: &MovedProxies| {
+            record: move |key, _trees: &ColliderTrees, _moves: &MovedProxies| {
+                #[cfg(test)]
+                let (trees, moves) = (_trees, _moves);
                 let old = admission.key;
                 admission.key = key;
                 let changed = if key == Key::PLACEHOLDER { old } else { key };
@@ -175,6 +222,20 @@ impl Sites {
                     input.dirty.remove(old.id());
                 }
                 if key == Key::PLACEHOLDER {
+                    live.remove(&entity).unwrap();
+                    let entry = owners.get_mut(&admission.owner).unwrap();
+                    entry.1 -= 1;
+                    if entry.1 == 0 {
+                        owners.remove(&admission.owner);
+                    }
+                } else if live.insert(entity, admission).is_none() {
+                    owners
+                        .entry(admission.owner)
+                        .or_insert((admission.site, 0))
+                        .1 += 1;
+                }
+                #[cfg(test)]
+                if key == Key::PLACEHOLDER {
                     assert!(trees.get_proxy(old).is_none());
                     assert!(!moves.contains(old));
                     assert!(
@@ -183,7 +244,6 @@ impl Sites {
                             .moved_proxies
                             .contains(&old.id())
                     );
-                    live.remove(&entity).unwrap();
                 } else {
                     assert_eq!(trees.get_proxy(key).unwrap().collider, entity);
                     assert!(moves.contains(key));
@@ -193,8 +253,8 @@ impl Sites {
                             .moved_proxies
                             .contains(&key.id())
                     );
-                    live.insert(entity, admission);
                 }
+                #[cfg(test)]
                 writes.push(admission);
             },
         })
@@ -205,9 +265,27 @@ impl Storage for Sites {
     type Trees = (
         ResMut<'static, Sites>,
         Bindings<'static, 'static>,
-        Query<'static, 'static, &'static RigidBodyColliders, Allow<Disabled>>,
+        Query<'static, 'static, (&'static RigidBodyColliders, &'static RigidBody), Allow<Disabled>>,
     );
     type Moves = ();
+
+    fn can_publish(
+        (sites, bindings, _): &mut SystemParamItem<Self::Trees>,
+        entity: Entity,
+        key: Key,
+        kind: Kind,
+        membership: Membership,
+    ) -> bool {
+        if (key == Key::PLACEHOLDER || key.tree_type() != kind)
+            && let Some(a) = resolve(bindings, entity, key, membership)
+            && let Some(space) = sites.spaces.iter().find(|s| s.id == Some(a.site))
+            && space.trees.tree_for_type(kind).proxies.next_push_index() >= sites.limit()
+        {
+            sites.error = Some(SiteError::Capacity(entity));
+            return false;
+        }
+        true
+    }
 
     fn validate_insertion(
         trees: &mut SystemParamItem<Self::Trees>,
@@ -218,7 +296,18 @@ impl Storage for Sites {
             return true;
         };
         let body = attachment.body;
-        let Ok(colliders) = trees.2.get_inner(body) else {
+        // A new child cannot migrate an existing sibling. A body type
+        // replacement still validates its entire native list before writing.
+        if body != collider
+            && trees
+                .0
+                .live
+                .get(&collider)
+                .is_none_or(|a| a.key.is_standalone())
+        {
+            return true;
+        }
+        let Ok((colliders, _)) = trees.2.get_inner(body) else {
             return true;
         };
         Self::validate_body(trees, body, colliders, Membership::Current, key_for)
@@ -265,9 +354,17 @@ impl Storage for Sites {
                 .valid_component_id::<Site>()
                 .is_some_and(|id| discarded.contains(&id))
         {
-            trees.0.refusals.push(body);
+            trees.0.refuse(body);
             return false;
         }
+        // Reserve enough free IDs for every sibling before the first
+        // migration. StableVec fills holes before growing its backing table.
+        let destination = trees
+            .2
+            .get(body)
+            .ok()
+            .map(|(_, rb)| Kind::from_body(Some(*rb)));
+        let mut required = 0;
         for collider in colliders.iter() {
             if !membership.edits_existing::<Collider>(collider) {
                 continue;
@@ -275,6 +372,9 @@ impl Storage for Sites {
             let key = key_for(collider).unwrap_or(Key::PLACEHOLDER);
             if key == Key::PLACEHOLDER && !trees.0.live.contains_key(&collider) {
                 continue;
+            }
+            if destination.is_some_and(|kind| kind != key.tree_type()) {
+                required += 1;
             }
             // Selection performs all admission and slot checks. Dropping
             // this writer without publishing leaves both indexes untouched.
@@ -287,9 +387,18 @@ impl Storage for Sites {
             )
             .is_none()
             {
-                trees.0.refusals.push(body);
+                trees.0.refuse(body);
                 return false;
             }
+        }
+        if required > 0
+            && let Some(kind) = destination
+            && let Some((id, _)) = trees.0.owners.get(&body)
+            && let Some(space) = trees.0.spaces.iter().find(|s| s.id == Some(*id))
+            && space.trees.tree_for_type(kind).proxies.len() + required > trees.0.limit()
+        {
+            trees.0.error = Some(SiteError::Capacity(body));
+            return false;
         }
         true
     }
@@ -304,12 +413,16 @@ impl Storage for Sites {
             return None;
         }
         let (i, _) = sites.validate(collider, resolve(bindings, collider, key, membership))?;
-        sites.metadata_writes += 1;
+        #[cfg(test)]
+        {
+            sites.metadata_writes += 1;
+        }
         sites.spaces[i].inputs[key.tree_type() as usize].invalidate();
         sites.spaces[i].trees.get_proxy_mut(key)
     }
 }
 
+#[cfg(test)]
 fn setup() -> (App, [Site; 2]) {
     let mut app = App::new();
     app.init_schedule(PhysicsSchedule)
@@ -340,20 +453,24 @@ fn setup() -> (App, [Site; 2]) {
     (app, ids)
 }
 
+#[cfg(test)]
 fn shape() -> Collider {
     Collider::capsule(0.5, 2.0)
 }
 
+#[cfg(test)]
 fn key(world: &World, entity: Entity) -> Key {
     *world.get::<Key>(entity).unwrap()
 }
 
+#[cfg(test)]
 fn spawn(world: &mut World, bundle: impl Bundle) -> Entity {
     let entity = world.commands().spawn((Transform::default(), bundle)).id();
     world.flush();
     entity
 }
 
+#[cfg(test)]
 fn check(
     world: &World,
     site: Site,
@@ -616,6 +733,7 @@ fn site_admission_static_resize_and_flags() {
 // Compare all occupied slots and both movement indexes, including pending
 // work on unrelated colliders. Writer count catches insert-then-undo.
 #[derive(Debug, PartialEq)]
+#[cfg(test)]
 struct Snapshot {
     live: HashMap<Entity, Admission>,
     writes: usize,
@@ -633,6 +751,7 @@ struct Snapshot {
     pending: Vec<Vec<ProxyId>>,
 }
 
+#[cfg(test)]
 fn snapshot(world: &World) -> Snapshot {
     let sites = world.resource::<Sites>();
     let mut result = Snapshot {
@@ -665,6 +784,7 @@ fn snapshot(world: &World) -> Snapshot {
     result
 }
 
+#[cfg(test)]
 fn refused(world: &mut World, operation: impl FnOnce(&mut World) -> Entity) {
     let before = snapshot(world);
     let count = world.resource::<Sites>().refusals.len();
@@ -769,6 +889,7 @@ fn site_admission_occupancy_and_stale_cleanup() {
     check(world, b, survivor, Kind::Standalone, None);
 }
 
+#[cfg(test)]
 fn parity_app(ordinary: bool) -> (App, Option<Site>) {
     if ordinary {
         let mut app = App::new();
@@ -958,12 +1079,14 @@ fn site_admission_body_flags_are_atomic() {
     body_retry(BodyEdit::SetFlag);
 }
 
+#[cfg(test)]
 enum BodyEdit {
     Migrate,
     MigrateAfterRefresh,
     SetFlag,
 }
 
+#[cfg(test)]
 fn body_retry(edit: BodyEdit) {
     let flags = matches!(edit, BodyEdit::SetFlag);
     for invalid in [0, 1] {
@@ -1052,11 +1175,14 @@ fn body_retry(edit: BodyEdit) {
 
 // Observe the synchronous writes inside one World::flush, including those of
 // the ordinary plugin, without adding a resource or changing observer order.
+#[cfg(test)]
 type Publication = (Key, Entity, Option<Entity>, Flags, CollisionLayers);
+#[cfg(test)]
 thread_local! {
     static TRACE: RefCell<Option<Vec<Option<Publication>>>> = const { RefCell::new(None) };
 }
 
+#[cfg(test)]
 pub(super) fn trace_write(key: Key, trees: &ColliderTrees) {
     TRACE.with_borrow_mut(|trace| {
         if let Some(trace) = trace {
@@ -1068,12 +1194,14 @@ pub(super) fn trace_write(key: Key, trees: &ColliderTrees) {
     });
 }
 
+#[cfg(test)]
 fn trace_flush(world: &mut World) -> Vec<Option<Publication>> {
     TRACE.set(Some(Vec::new()));
     world.flush();
     TRACE.take().unwrap()
 }
 
+#[cfg(test)]
 fn flush_publication(
     world: &mut World,
     site: Option<Site>,
@@ -1116,6 +1244,7 @@ fn flush_publication(
     );
 }
 
+#[cfg(test)]
 fn disable<M: Component + Default>(world: &mut World, e: Entity) {
     world.commands().entity(e).insert(M::default());
     world.flush();
@@ -1452,6 +1581,7 @@ fn site_admission_retag_during_flag_discard() {
     }
 }
 
+#[cfg(test)]
 fn body_loses_site(site_first: Option<bool>) {
     let (mut app, [a, b]) = setup();
     let world = app.world_mut();
@@ -1523,6 +1653,7 @@ fn body_loses_site(site_first: Option<bool>) {
     check(world, b, peer, Kind::Dynamic, Some(peer));
 }
 
+#[cfg(test)]
 enum Migration {
     BodyOnly,
     ShapeFirst,
@@ -1549,6 +1680,7 @@ fn site_admission_self_migration_refuses_invalid_sibling() {
     }
 }
 
+#[cfg(test)]
 fn self_migration(ordinary: bool, invalid: bool, edit: Migration) {
     let (mut app, site) = parity_app(ordinary);
     let world = app.world_mut();
@@ -1651,4 +1783,5 @@ fn self_migration(ordinary: bool, invalid: bool, edit: Migration) {
     }
 }
 
+#[cfg(test)]
 mod site_routing;
