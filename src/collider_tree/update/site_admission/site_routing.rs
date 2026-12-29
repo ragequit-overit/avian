@@ -27,7 +27,10 @@ fn step_app(routed: bool) -> (App, [Site; 2]) {
     app.insert_resource(routing::ClosedStep)
         .init_resource::<Refused>();
     let ids = if routed {
-        app.init_resource::<Sites>();
+        app.init_resource::<Sites>().configure_sets(
+            FixedPostUpdate,
+            PhysicsSystems::StepSimulation.run_if(routing::may_advance),
+        );
         [0, 1].map(|i| {
             let root = app.world_mut().spawn_empty().id();
             app.world_mut().resource_mut::<Sites>().occupy(i, root)
@@ -123,8 +126,14 @@ struct Sample {
     pos: RVector,
     vel: Vector,
     edges: Vec<(usize, bool)>,
-    impulse: Vector,
-    gross: f32,
+    contact_total: Vector,
+    absolute_total: f32,
+}
+
+#[derive(Debug, PartialEq)]
+struct Impact {
+    state: Sample,
+    applied: Momentum,
 }
 
 fn sample(w: &World, body: Entity, walls: &[Entity; 2]) -> Sample {
@@ -134,8 +143,8 @@ fn sample(w: &World, body: Entity, walls: &[Entity; 2]) -> Sample {
         pos: w.get::<Position>(body).unwrap().0,
         vel: w.get::<LinearVelocity>(body).unwrap().0,
         edges: vec![],
-        impulse: Vector::ZERO,
-        gross: 0.,
+        contact_total: Vector::ZERO,
+        absolute_total: 0.,
     };
     for p in w.resource::<ContactGraph>().contact_pairs_with(body) {
         let first = p.collider1 == body;
@@ -146,8 +155,8 @@ fn sample(w: &World, body: Entity, walls: &[Entity; 2]) -> Sample {
             p.is_touching(),
         ));
         let sign = if first { -1. } else { 1. };
-        out.impulse += sign * p.total_normal_impulse();
-        out.gross += p
+        out.contact_total += sign * p.total_normal_impulse();
+        out.absolute_total += p
             .manifolds
             .iter()
             .flat_map(|m| &m.points)
@@ -157,7 +166,7 @@ fn sample(w: &World, body: Entity, walls: &[Entity; 2]) -> Sample {
     out
 }
 
-fn impacts(routed: bool, order: &[usize]) -> [Vec<Sample>; 2] {
+fn impacts(routed: bool, order: &[usize]) -> [Vec<Impact>; 2] {
     let (mut app, sites) = step_app(routed);
     let mut walls = [Entity::PLACEHOLDER; 2];
     let mut balls = walls;
@@ -171,6 +180,7 @@ fn impacts(routed: bool, order: &[usize]) -> [Vec<Sample>; 2] {
             );
         }
     }
+    observe_momentum(&mut app, balls);
     let mut traces = [vec![], vec![]];
     for step in 1..=20 {
         if step == 6 || step == 8 {
@@ -178,13 +188,20 @@ fn impacts(routed: bool, order: &[usize]) -> [Vec<Sample>; 2] {
                 *app.world_mut().get_mut::<Collider>(walls[i]).unwrap() = slab(1.);
             }
         }
+        let before = balls.map(|e| app.world().get::<LinearVelocity>(e).map(|v| v.0.x));
+        app.world_mut()
+            .resource_mut::<Velocities>()
+            .samples
+            .iter_mut()
+            .for_each(Vec::clear);
         app.update();
         for &i in order {
             let state = sample(app.world(), balls[i], &walls);
-            if state.gross > 1. || step == 20 {
-                eprintln!("routed {routed} {order:?} role {i} step {step} {state:?}");
+            let applied = momentum(app.world(), i, before[i].unwrap(), state.vel.x);
+            if state.absolute_total > 1. || step == 20 {
+                eprintln!("routed {routed} {order:?} role {i} step {step} {state:?} {applied:?}");
             }
-            traces[i].push(state);
+            traces[i].push(Impact { state, applied });
         }
     }
     traces
@@ -195,24 +212,29 @@ fn site_routing_impact() {
     let [a, _] = impacts(false, &[0]);
     let [_, b] = impacts(false, &[1]);
     let [_, wrong] = impacts(false, &[0, 1]);
-    let arrest = |trace: &[Sample]| trace.iter().position(|s| s.vel.x == 0.).unwrap() + 1;
+    let arrest = |trace: &[Impact]| trace.iter().position(|hit| hit.state.vel.x == 0.).unwrap() + 1;
     assert_eq!((arrest(&a), arrest(&b), arrest(&wrong)), (13, 17, 13));
-    assert_eq!(wrong[12].pos, a[12].pos);
-    assert!(wrong[12].edges.contains(&(0, true)));
+    assert_eq!(wrong[12], a[12]);
+    assert!(wrong[12].state.edges.contains(&(0, true)));
     let controls = [a, b];
     for (i, trace) in controls.iter().enumerate() {
-        // The solver reports gross normal impulses over substeps, including
-        // residual corrections. Measure net momentum separately for 1 kg.
-        let net = trace[19].vel - Vector::X * 2.;
-        assert_eq!(net, Vector::NEG_X * 2.);
-        assert_eq!(trace.iter().position(|s| s.gross > 0.), Some(12 + 4 * i));
-        assert!(trace.iter().all(|s| s.impulse == Vector::NEG_X * s.gross));
-        assert_eq!(trace.iter().filter(|s| s.gross > 1.).count(), 1);
-        assert!(
-            trace
-                .iter()
-                .all(|s| s.edges.len() <= 1 && s.edges.iter().all(|e| e.0 == i))
-        );
+        // Contact statistics sum accumulated impulses, not the changes
+        // actually applied. The latter include warm starts and cancellations.
+        let arrest = 12 + 4 * i;
+        for (step, Impact { state, applied }) in trace.iter().enumerate() {
+            assert_eq!(applied.net, if step == arrest { -2. } else { 0. });
+            assert_eq!(state.contact_total, Vector::NEG_X * state.absolute_total);
+            assert!(state.edges.len() <= 1 && state.edges.iter().all(|e| e.0 == i));
+            if step < arrest {
+                assert_eq!(applied.magnitude, 0.);
+                assert_eq!(state.absolute_total, 0.);
+            } else if step == arrest {
+                assert!(applied.magnitude > applied.net.abs());
+                assert_ne!(applied.magnitude, f64::from(state.absolute_total));
+            }
+            assert_eq!(state.absolute_total > 1., step == arrest);
+        }
+        assert_eq!(trace[19].state.vel - Vector::X * 2., Vector::NEG_X * 2.);
     }
     for order in [[0, 1], [1, 0]] {
         assert_eq!(impacts(true, &order), controls);
@@ -856,7 +878,7 @@ fn site_routing_withdraw_and_reuse() {
     eprintln!("gap response {state:?}");
     assert_eq!(state.edges.len(), 1);
     assert_eq!(state.edges[0].0, 1);
-    assert_eq!(state.impulse, Vector::NEG_X * 2.);
+    assert_eq!(state.contact_total, Vector::NEG_X * 2.);
     assert_eq!(state.vel, Vector::ZERO);
     w.entity_mut(left).despawn();
     w.flush();
@@ -1156,4 +1178,272 @@ fn site_routing_attached_owner_and_exclusions() {
     app.update();
     assert!(available(app.world_mut(), a));
     assert_ne!(bounds(app.world(), 0, one), saved);
+}
+
+#[test]
+fn site_routing_dependent_casters() {
+    for child in [false, true] {
+        let (mut app, [a, b]) = step_app(true);
+        let w = app.world_mut();
+        let left = wall(w, a, 2., 1.);
+        let right = wall(w, b, 1., 1.);
+        let owner = spawn(w, (a, RigidBody::Static, Position(xy(1., 4.))));
+        let proxy = if child {
+            spawn(w, (OwnedBy(owner), ChildOf(owner), ball()))
+        } else {
+            w.entity_mut(owner).insert(ball());
+            owner
+        };
+        let dependent = caster(w, a);
+        w.entity_mut(dependent)
+            .remove::<Site>()
+            .insert(OwnedBy(owner));
+        let peer = caster(w, b);
+        app.update();
+        let w = app.world_mut();
+        let live = &w.resource::<Sites>().live;
+        assert_eq!(live[&proxy].owner, owner);
+        assert_eq!(live.contains_key(&owner), !child);
+        assert!(!live.contains_key(&dependent));
+        check_caster(w, dependent, Some(left));
+        check_caster(w, peer, Some(right));
+        assert_eq!(visits(w), [8, 8]);
+        w.entity_mut(owner).insert(b);
+        app.update();
+        let w = app.world_mut();
+        check_caster(w, peer, Some(right));
+        check_caster(w, dependent, None);
+        // Exactly the independent B caster's two four-tree traversals.
+        assert_eq!(visits(w), [0, 8]);
+        w.entity_mut(owner).insert(a);
+        app.update();
+        check_caster(app.world(), dependent, Some(left));
+        check_caster(app.world(), peer, Some(right));
+        assert_eq!(visits(app.world()), [8, 8]);
+    }
+}
+
+#[derive(Resource, Debug, PartialEq)]
+struct Incoming {
+    pose: RVector,
+    velocity: Vector,
+    tight: ColliderAabb,
+    leaf: ColliderAabb,
+    keys: Vec<Key>,
+    pair: bool,
+}
+
+fn recovery(routed: bool) -> (Incoming, Sample) {
+    let (mut app, [a, b]) = step_app(routed);
+    let w = app.world_mut();
+    let target = wall(w, a, 0., 1.);
+    let body = mover(w, a, -47. / 128.);
+    w.entity_mut(body)
+        .insert((LinearVelocity::ZERO, SpeculativeCcd::new(0.125)));
+    let peer_wall = routed.then(|| wall(w, b, 0., 1.));
+    app.update();
+    let w = app.world_mut();
+    assert!(w.resource::<ContactGraph>().active_pairs().is_empty());
+    w.entity_mut(body).insert(LinearVelocity(Vector::X * 8.));
+    let peer = routed.then(|| {
+        w.entity_mut(target).insert(b);
+        mover(w, b, -0.125)
+    });
+    app.update();
+    let w = app.world_mut();
+    if let Some(peer) = peer {
+        assert_eq!(w.get::<LinearVelocity>(peer).unwrap().0, Vector::ZERO);
+        assert!(
+            w.resource::<ContactGraph>()
+                .contains(peer, peer_wall.unwrap())
+        );
+        assert!(w.resource::<Sites>().spaces[0].retry);
+        w.entity_mut(target).insert(a);
+    }
+    assert!(!w.resource::<ContactGraph>().contains(body, target));
+    app.add_systems(
+        PhysicsSchedule,
+        (move |w: &mut World| {
+            let key = key(w, body);
+            let (trees, moves) = if let Some(sites) = w.get_resource::<Sites>() {
+                let space = &sites.spaces[0];
+                (&space.trees, &space.moves)
+            } else {
+                (w.resource::<ColliderTrees>(), w.resource::<MovedProxies>())
+            };
+            let leaf = w.get::<EnlargedAabb>(body).unwrap().get();
+            assert_eq!(
+                trees.dynamic_tree.get_proxy_aabb(key.id()),
+                Some(Aabb::from(leaf))
+            );
+            let incoming = Incoming {
+                pose: w.get::<Position>(body).unwrap().0,
+                velocity: w.get::<LinearVelocity>(body).unwrap().0,
+                tight: *w.get::<ColliderAabb>(body).unwrap(),
+                leaf,
+                keys: moves.proxies().to_vec(),
+                pair: w.resource::<ContactGraph>().contains(body, target),
+            };
+            let growth = w.resource::<NarrowPhaseConfig>().contact_tolerance
+                * w.resource::<PhysicsLengthUnit>().0;
+            let plain = ball().aabb(incoming.pose, Rot::IDENTITY, growth);
+            let wall = w.get::<EnlargedAabb>(target).unwrap().get();
+            assert!(plain.max.x + w.get::<ColliderAabbMargin>(body).unwrap().0 < wall.min.x);
+            eprintln!(
+                "routed {routed} plain {} wall {} {incoming:?}",
+                plain.max.x, wall.min.x
+            );
+            assert!(incoming.tight.intersects(&wall) && incoming.pair);
+            assert_eq!(incoming.keys, [key]);
+            w.insert_resource(incoming);
+        })
+        .after(BroadPhaseSystems::CollectCollisions)
+        .before(PhysicsStepSystems::NarrowPhase),
+    );
+    app.update();
+    let state = sample(app.world(), body, &[target, Entity::PLACEHOLDER]);
+    (app.world_mut().remove_resource().unwrap(), state)
+}
+
+#[test]
+fn site_routing_speculative_recovery() {
+    let isolated = recovery(false);
+    let repaired = recovery(true);
+    assert!(isolated.1.vel.x < 8.);
+    assert_eq!(repaired, isolated);
+}
+
+#[test]
+fn site_routing_retained_candidate() {
+    let (mut app, [a, b]) = step_app(true);
+    let target = wall(app.world_mut(), a, 0., 0.125);
+    let body = mover(app.world_mut(), a, -0.5);
+    let read = |app: &App| sample(app.world(), body, &[target, Entity::PLACEHOLDER]);
+    for step in 1..=12 {
+        if step == 6 || step == 8 {
+            *app.world_mut().get_mut::<Collider>(target).unwrap() = slab(1.);
+        }
+        app.update();
+    }
+    let before = read(&app);
+    eprintln!("retained {before:?}");
+    assert_eq!(before.edges, [(0, false)]);
+    assert_eq!(before.vel, Vector::X * 2.);
+    assert_eq!(before.absolute_total, 0.);
+    let elapsed = app.world().resource::<Time<Physics>>().elapsed();
+    app.world_mut().entity_mut(target).insert(b);
+    app.update();
+    assert_eq!(read(&app), before);
+    assert_eq!(app.world().resource::<Time<Physics>>().elapsed(), elapsed);
+    app.world_mut().entity_mut(target).insert(a);
+    app.update();
+    let [control, _] = impacts(false, &[0]);
+    assert_eq!(before, control[11].state);
+    assert_eq!(read(&app), control[12].state);
+}
+
+// Passive velocity samples at the boundaries of the native solver sets.
+// These 1 kg balls have only X momentum and no external forces.
+#[derive(Resource)]
+struct Velocities {
+    bodies: [Entity; 2],
+    samples: [Vec<f64>; 2],
+}
+
+fn capture_velocity(
+    mut trace: ResMut<Velocities>,
+    indices: Query<&SolverBodyIndex>,
+    bodies: Res<crate::dynamics::solver::solver_body::SolverBodies>,
+) {
+    for (i, entity) in trace.bodies.into_iter().enumerate() {
+        if entity == Entity::PLACEHOLDER {
+            continue;
+        }
+        let index = *indices.get(entity).unwrap();
+        assert_eq!(bodies.get_entity(index), Some(entity));
+        let v = bodies.get(index).unwrap().linear_velocity;
+        assert_eq!(v, Vector::X * v.x);
+        trace.samples[i].push(f64::from(v.x));
+    }
+}
+
+fn observe_momentum(app: &mut App, bodies: [Entity; 2]) {
+    use crate::dynamics::{
+        integrator::IntegrationSystems as I, solver::schedule::SubstepSolverSystems as S,
+    };
+    app.insert_resource(Velocities {
+        bodies,
+        samples: default(),
+    })
+    .add_systems(
+        PhysicsSchedule,
+        (
+            capture_velocity.in_set(SolverSystems::PreSubstep),
+            capture_velocity
+                .after(SolverSystems::Restitution)
+                .before(SolverSystems::Finalize),
+        ),
+    )
+    .add_systems(
+        SubstepSchedule,
+        (
+            capture_velocity.after(I::Velocity).before(S::WarmStart),
+            capture_velocity
+                .after(S::WarmStart)
+                .before(S::SolveConstraints),
+            capture_velocity
+                .after(S::SolveConstraints)
+                .before(I::Position),
+            capture_velocity.after(I::Position).before(S::Relax),
+            #[cfg(feature = "xpbd_joints")]
+            capture_velocity
+                .after(S::Relax)
+                .before(crate::dynamics::solver::xpbd::XpbdSolverSystems::SolveConstraints),
+            #[cfg(feature = "xpbd_joints")]
+            capture_velocity
+                .after(crate::dynamics::solver::xpbd::XpbdSolverSystems::VelocityProjection)
+                .before(S::Damping),
+            #[cfg(not(feature = "xpbd_joints"))]
+            capture_velocity.after(S::Relax).before(S::Damping),
+            capture_velocity.after(S::Damping),
+        ),
+    );
+}
+
+#[derive(Debug, PartialEq)]
+struct Momentum {
+    terms: Vec<f64>,
+    net: f64,
+    magnitude: f64,
+}
+
+fn momentum(w: &World, i: usize, before: f32, after: f32) -> Momentum {
+    let samples = &w.resource::<Velocities>().samples[i];
+    let n = w.resource::<SubstepCount>().0 as usize;
+    assert_eq!(
+        samples.len(),
+        2 + (6 + usize::from(cfg!(feature = "xpbd_joints"))) * n
+    );
+    // Preparation, then [integration, warm start, biased solve, position,
+    // relaxation, optional XPBD, damping] per substep, restitution and
+    // writeback. Deltas measure the net change within each stage.
+    let mut last = f64::from(before);
+    let terms: Vec<_> = samples
+        .iter()
+        .copied()
+        .chain([f64::from(after)])
+        .map(|v| {
+            let delta = v - last;
+            last = v;
+            delta
+        })
+        .collect();
+    let net = terms.iter().sum::<f64>();
+    let magnitude = terms.iter().map(|v| v.abs()).sum();
+    assert_eq!(net, f64::from(after) - f64::from(before));
+    Momentum {
+        terms,
+        net,
+        magnitude,
+    }
 }

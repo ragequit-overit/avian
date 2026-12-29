@@ -100,6 +100,14 @@ fn resolve(
 }
 
 impl Sites {
+    // A retag does not move the owner's existing self or child proxies.
+    fn owner_agrees(&self, request: &Admission) -> bool {
+        !self
+            .live
+            .values()
+            .any(|old| old.owner == request.owner && old.site != request.site)
+    }
+
     fn occupy(&mut self, index: usize, root: Entity) -> Site {
         let space = &mut self.spaces[index];
         assert!(space.trees.iter_trees().all(|t| t.proxies.is_empty()));
@@ -220,10 +228,7 @@ impl Storage for Sites {
                         body == a.owner
                             && membership.retains::<RigidBody>(body)
                             && matches!(bindings.get(body), Ok((_, _, _, true)))
-                    }) && !sites
-                        .live
-                        .values()
-                        .any(|old| old.owner == a.owner && old.site != a.site)
+                    }) && sites.owner_agrees(a)
                 }),
             Change::Withdraw => sites.live.get(&collider).copied().filter(|a| a.key == key),
         };

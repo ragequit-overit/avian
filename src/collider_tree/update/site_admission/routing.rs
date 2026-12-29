@@ -78,6 +78,23 @@ impl Authority<'_, '_> {
     }
 }
 
+// On the first valid pre-step, recover the solver publication skipped
+// during refusal. Use the current attachment and awake body, including
+// angular motion of off-center children, just like the post-solve pass.
+#[derive(SystemParam)]
+pub struct Recovery<'w, 's> {
+    attachments: Query<'w, 's, &'static ColliderOf>,
+    motions: Query<'w, 's, SpeculativeMotion<'static>, With<SolverBodyIndex>>,
+    time: Res<'w, Time>,
+}
+
+impl Recovery<'_, '_> {
+    pub(crate) fn motion(&self, entity: Entity) -> Option<(SpeculativeMotion<'_>, f32)> {
+        let owner = self.attachments.get(entity).ok()?.body;
+        Some((self.motions.get(owner).ok()?, self.time.delta_secs()))
+    }
+}
+
 #[derive(SystemParam)]
 pub struct Writes<'w, 's> {
     sites: ResMut<'w, Sites>,
@@ -165,6 +182,35 @@ impl Reads<'_, '_> {
     }
 }
 
+// Collection cannot withdraw an existing candidate from the shared
+// narrow phase. Refuse entry before advancing physics time if any retained
+// pair belongs to a space that cannot be serviced. Unpaired spaces may
+// still be withheld locally by the update and collection systems.
+pub(super) fn may_advance(reads: Reads, graph: Res<ContactGraph>) -> bool {
+    let sites = &reads.sites;
+    let mut paired = [false; 2];
+    for pair in graph.active_pairs().iter().chain(graph.sleeping_pairs()) {
+        let (Some(a), Some(b)) = (
+            sites.live.get(&pair.collider1),
+            sites.live.get(&pair.collider2),
+        ) else {
+            return false;
+        };
+        let Some(index) = sites.spaces.iter().position(|s| s.id == Some(a.site)) else {
+            return false;
+        };
+        if a.site != b.site {
+            return false;
+        }
+        paired[index] = true;
+    }
+    sites
+        .spaces
+        .iter()
+        .zip(paired)
+        .all(|(space, paired)| !paired || reads.ready(space))
+}
+
 #[derive(SystemParam)]
 pub(crate) struct Selection<'w, 's> {
     reads: Reads<'w, 's>,
@@ -200,6 +246,7 @@ impl Selection<'_, '_> {
         };
         if (key == Key::PLACEHOLDER && reads.authority.has_collider.contains(entity))
             || !reads.authority.enabled.contains(a.owner)
+            || !reads.sites.owner_agrees(&a)
             || reads.sites.live.get(&entity).is_some_and(|old| old != &a)
         {
             return false;

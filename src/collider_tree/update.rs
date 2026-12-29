@@ -1028,6 +1028,60 @@ impl<'a> UpdateBatch<'a> {
     }
 }
 
+type SpeculativeMotion<'a> = (
+    &'a Position,
+    &'a ComputedCenterOfMass,
+    &'a LinearVelocity,
+    &'a AngularVelocity,
+    &'a SpeculativeCcd,
+);
+
+#[inline]
+fn collider_aabb<C: AnyCollider>(
+    collider: &C,
+    pos: &Position,
+    rot: &Rotation,
+    growth: f32,
+    context: ColliderContext<C::Context>,
+    motion: Option<(SpeculativeMotion<'_>, f32)>,
+) -> ColliderAabb {
+    if let Some(((rb_pos, center_of_mass, lin_vel, ang_vel, speculative), delta_secs)) = motion {
+        let max_distance = speculative.max_distance;
+        // Opt-in velocity-expanded AABB: sweep the collider from its current pose to
+        // where it would be next frame, so the broad phase and swept CCD can predict
+        // contacts ahead. Note that this is only really needed by CCD for cases like
+        // two fast-moving objects coming into contact from different directions,
+        // because with tight AABBs, sweeping the shapes would not find any AABB intersection.
+
+        // Velocity of this collider. For off-center (child) colliders on a rotating
+        // body, the collider orbits the center of mass, which adds to its velocity.
+        let offset = (pos.0 - rb_pos.0).f32() - center_of_mass.0;
+        #[cfg(feature = "2d")]
+        let vel = lin_vel.0 + Vec2::new(-ang_vel.0 * offset.y, ang_vel.0 * offset.x);
+        #[cfg(feature = "3d")]
+        let vel = lin_vel.0 + ang_vel.0.cross(offset);
+
+        // Expand the AABB along the velocity, but no further than the speculative margin.
+        let movement = (vel * delta_secs).clamp_length_max(max_distance);
+
+        #[cfg(feature = "2d")]
+        let end_rot = *rot * Rotation::radians(ang_vel.0 * delta_secs);
+        #[cfg(feature = "3d")]
+        let end_rot = (Quat::from_scaled_axis(ang_vel.0 * delta_secs) * rot.0).fast_renormalize();
+
+        collider.swept_aabb_with_context(
+            pos.0,
+            *rot,
+            pos.0 + movement.real(),
+            end_rot,
+            growth,
+            context,
+        )
+    } else {
+        collider.aabb_with_context(pos.0, *rot, growth, context)
+    }
+}
+
 /// Updates the AABBs of the colliders of each [`SolverBody`] (awake dynamic and kinematic bodies)
 /// after the physics step.
 ///
@@ -1123,41 +1177,9 @@ fn update_solver_body_aabbs<C: AnyCollider>(
                 let context = ColliderContext::new(collider_entity, &*collider_context);
                 let growth = contact_tolerance + collision_margin;
 
-                *aabb = if let Some(max_distance) = speculative_ccd.map(|s| s.max_distance) {
-                    // Opt-in velocity-expanded AABB: sweep the collider from its current pose to
-                    // where it would be next frame, so the broad phase and swept CCD can predict
-                    // contacts ahead. Note that this is only really needed by CCD for cases like
-                    // two fast-moving objects coming into contact from different directions,
-                    // because with tight AABBs, sweeping the shapes would not find any AABB intersection.
-
-                    // Velocity of this collider. For off-center (child) colliders on a rotating
-                    // body, the collider orbits the center of mass, which adds to its velocity.
-                    let offset = (pos.0 - rb_pos.0).f32() - center_of_mass.0;
-                    #[cfg(feature = "2d")]
-                    let vel = lin_vel.0 + Vec2::new(-ang_vel.0 * offset.y, ang_vel.0 * offset.x);
-                    #[cfg(feature = "3d")]
-                    let vel = lin_vel.0 + ang_vel.0.cross(offset);
-
-                    // Expand the AABB along the velocity, but no further than the speculative margin.
-                    let movement = (vel * delta_secs).clamp_length_max(max_distance);
-
-                    #[cfg(feature = "2d")]
-                    let end_rot = *rot * Rotation::radians(ang_vel.0 * delta_secs);
-                    #[cfg(feature = "3d")]
-                    let end_rot =
-                        (Quat::from_scaled_axis(ang_vel.0 * delta_secs) * rot.0).fast_renormalize();
-
-                    collider.swept_aabb_with_context(
-                        pos.0,
-                        *rot,
-                        pos.0 + movement.real(),
-                        end_rot,
-                        growth,
-                        context,
-                    )
-                } else {
-                    collider.aabb_with_context(pos.0, *rot, growth, context)
-                };
+                let motion = speculative_ccd
+                    .map(|ccd| ((rb_pos, center_of_mass, lin_vel, ang_vel, ccd), delta_secs));
+                *aabb = collider_aabb(&*collider, pos, rot, growth, context, motion);
 
                 // Recompute the cached AABB margin if the collider shape changed.
                 if collider.is_changed() {
@@ -1215,6 +1237,7 @@ pub fn update_moved_collider_aabbs<C: AnyCollider>(
     moved_proxies: ResMut<MovedProxies>,
     enlarged_proxies: ResMut<EnlargedProxies>,
     #[cfg(all(test, feature = "default-collider"))] routed: Option<site_admission::routing::Writes>,
+    #[cfg(all(test, feature = "default-collider"))] recovery: site_admission::routing::Recovery,
     collider_context: StaticSystemParam<C::Context>,
     mut diagnostics: ResMut<ColliderTreeDiagnostics>,
     last_tick: Res<LastPhysicsTick>,
@@ -1273,7 +1296,11 @@ pub fn update_moved_collider_aabbs<C: AnyCollider>(
             // Update tight-fitting AABB.
             let context = ColliderContext::new(entity, &*collider_context);
             let growth = contact_tolerance + collision_margin;
-            *aabb = collider.aabb_with_context(pos.0, *rot, growth, context);
+            #[cfg(all(test, feature = "default-collider"))]
+            let motion = if retry { recovery.motion(entity) } else { None };
+            #[cfg(not(all(test, feature = "default-collider")))]
+            let motion = None;
+            *aabb = collider_aabb(&*collider, &pos, &rot, growth, context, motion);
 
             // Recompute the cached AABB margin if the collider shape changed.
             if collider_changed {
