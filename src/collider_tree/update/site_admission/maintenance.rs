@@ -21,11 +21,14 @@ pub(super) const BUFFER_LIMIT: usize = 2
         + size_of::<[u128; 2]>()
         + 2 * size_of::<bool>());
 
-pub(super) fn supported(trees: &ColliderTrees) -> bool {
+pub(super) fn supported(trees: &ColliderTrees, checks: Option<&routing::Lookups>) -> bool {
     trees.iter_trees().all(|t| {
         let b = &t.bvh;
         t.proxies.len() <= SLOTS
             && t.proxies.iter().all(|(id, _)| {
+                if let Some(c) = checks {
+                    c.leaves.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                }
                 id < SLOTS
                     && b.primitives_to_nodes
                         .get(id)
@@ -94,14 +97,7 @@ pub(super) struct Ticket {
 
 pub(super) struct Job {
     pub ticket: Ticket,
-    pub delivery: Delivery,
-}
-
-pub(super) enum Delivery {
-    Worker(Task<ColliderTree>),
-    // Only the harness, outside all schedules, can stage a real worker
-    // result for delivery on a particular step.
-    Staged(Box<ColliderTree>),
+    pub task: Task<ColliderTree>,
 }
 
 #[derive(Resource, Default)]
@@ -112,6 +108,8 @@ pub(super) struct Jobs {
     pub rejected: usize,
     pub peak: usize,
     pub peak_bytes: usize,
+    // Sum of accessible buffer capacities on outputs polled this pass.
+    pub delivered_bytes: usize,
     // Test delivery gate. Workers remain free to finish.
     pub hold: bool,
 }
@@ -150,7 +148,7 @@ fn begin(
 ) {
     check_settings(&settings);
     for (i, space) in sites.spaces.iter_mut().enumerate() {
-        assert!(supported(&space.trees));
+        assert!(supported(&space.trees, None));
         for kind in Kind::ALL {
             let k = kind as usize;
             let tree = space.trees.tree_for_type(kind);
@@ -184,10 +182,7 @@ fn begin(
                 assert!(bytes(&snapshot) <= BUFFER_LIMIT);
                 snapshot
             });
-            jobs.slots[i][k] = Some(Job {
-                ticket,
-                delivery: Delivery::Worker(task),
-            });
+            jobs.slots[i][k] = Some(Job { ticket, task });
             jobs.issued += 1;
             jobs.peak = jobs.peak.max(jobs.count());
         }
@@ -195,6 +190,7 @@ fn begin(
 }
 
 fn finish(mut sites: ResMut<Sites>, mut jobs: ResMut<Jobs>) {
+    jobs.delivered_bytes = 0;
     if jobs.hold {
         return;
     }
@@ -204,22 +200,14 @@ fn finish(mut sites: ResMut<Sites>, mut jobs: ResMut<Jobs>) {
             let slot = &mut jobs.slots[i][k];
             let Some(job) = slot else { continue };
             let ticket = job.ticket;
-            let output = match &mut job.delivery {
-                Delivery::Worker(task) => {
-                    let Some(output) = check_ready(task) else {
-                        continue;
-                    };
-                    *slot = None;
-                    output
-                }
-                Delivery::Staged(_) => {
-                    let Delivery::Staged(output) = slot.take().unwrap().delivery else {
-                        unreachable!()
-                    };
-                    *output
-                }
+            let Some(output) = check_ready(&mut job.task) else {
+                continue;
             };
-            jobs.peak_bytes = jobs.peak_bytes.max(bytes(&output));
+            *slot = None;
+            assert!(output.proxies.is_empty());
+            let retained = bytes(&output);
+            jobs.delivered_bytes += retained;
+            jobs.peak_bytes = jobs.peak_bytes.max(retained);
             let input = &mut space.inputs[k];
             if Some(ticket.site) != space.id
                 || ticket.kind != kind

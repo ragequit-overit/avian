@@ -76,6 +76,15 @@ fn flights(routed: bool, order: &[usize], far: bool) -> [Vec<Flight>; 2] {
             );
         }
     }
+    record_flights(app, order, walls, balls)
+}
+
+fn record_flights(
+    mut app: App,
+    order: &[usize],
+    walls: [Entity; 2],
+    balls: [Entity; 2],
+) -> [Vec<Flight>; 2] {
     observe_momentum(&mut app, balls);
     app.init_resource::<Deltas>().add_systems(
         PhysicsSchedule,
@@ -484,23 +493,16 @@ fn held() -> (App, [Site; 2]) {
     (app, sites)
 }
 
-// Wait only in the test driver between updates, never in the routed
-// systems. No frame count or worker scheduling assumption.
-fn stage(w: &mut World) -> usize {
-    use maintenance::Delivery;
-    let mut jobs = w.resource_mut::<Jobs>();
-    assert!(jobs.hold);
-    let mut retained = 0;
-    for job in jobs.slots.iter_mut().flatten().flatten() {
-        let Delivery::Worker(task) = &mut job.delivery else {
-            panic!()
-        };
-        let output = bevy::tasks::block_on(task);
-        assert!(output.proxies.is_empty());
-        retained += maintenance::bytes(&output);
-        job.delivery = Delivery::Staged(Box::new(output));
+// Synchronize only the test driver between updates. Leave the original
+// handles and outputs untouched for the scheduled nonblocking poll.
+fn wait_ready(w: &World) {
+    let jobs = w.resource::<Jobs>();
+    assert!(jobs.hold && jobs.count() > 0);
+    for job in jobs.slots.iter().flatten().flatten() {
+        while !job.task.is_finished() {
+            std::thread::yield_now();
+        }
     }
-    retained
 }
 
 fn release(app: &mut App) {
@@ -550,7 +552,7 @@ fn site_maintenance_adaptive() {
                 (sites[i], Kind::Static, modes[i])
             );
         }
-        let retained = stage(w);
+        wait_ready(w);
         let before = w
             .resource::<Sites>()
             .spaces
@@ -558,6 +560,7 @@ fn site_maintenance_adaptive() {
             .map(|s| s.trees.static_tree.bvh.nodes.as_ptr());
         release(&mut app);
         let w = app.world();
+        let retained = w.resource::<Jobs>().delivered_bytes;
         let n = (round + 1) * 2;
         assert_eq!(totals(w), (n, n, 0, 0));
         eprintln!(
@@ -615,7 +618,7 @@ fn site_maintenance_retire_saturated() {
         let w = app.world_mut();
         let base = cycle * 12;
         assert_eq!(totals(w), (base + 8, cycle * 8, cycle * 4, 8));
-        let retained = stage(w);
+        wait_ready(w);
         let old = sites[0];
         assert!(w.resource::<ContactGraph>().active_pairs().is_empty());
         for e in residents[0].drain(..) {
@@ -639,6 +642,7 @@ fn site_maintenance_retire_saturated() {
         }
         release(&mut app);
         let w = app.world();
+        let retained = w.resource::<Jobs>().delivered_bytes;
         assert_eq!(totals(w), (base + 8, cycle * 8 + 4, cycle * 4 + 4, 0));
         for (i, row) in residents.iter().enumerate() {
             for &e in row {
@@ -650,7 +654,7 @@ fn site_maintenance_retire_saturated() {
             totals(app.world()),
             (base + 12, cycle * 8 + 4, cycle * 4 + 4, 4)
         );
-        stage(app.world_mut());
+        wait_ready(app.world());
         release(&mut app);
         let w = app.world();
         assert_eq!(totals(w), (base + 12, cycle * 8 + 8, cycle * 4 + 4, 0));
@@ -708,7 +712,7 @@ fn site_maintenance_replacement_and_refit() {
         app.update();
         let w = app.world_mut();
         check_peer(w, b, target, eye, Some(0));
-        stage(w);
+        wait_ready(w);
         let k = Kind::Static as usize;
         let ticket = w.resource::<Jobs>().slots[1][k].as_ref().unwrap().ticket;
         match edit {
@@ -744,7 +748,7 @@ fn site_maintenance_replacement_and_refit() {
         check_peer(w, b, target, eye, Some(usize::from(edit != 0)));
         app.update();
         assert!(app.world().resource::<Before>().keys[1].is_empty());
-        stage(app.world_mut());
+        wait_ready(app.world());
         release(&mut app);
         assert_eq!(totals(app.world()), (3, 2, 1, 0));
         bounds(app.world(), 1, target);
@@ -768,7 +772,7 @@ fn site_maintenance_outstanding_service() {
     app.update();
     let w = app.world_mut();
     assert_eq!(totals(w), (4, 0, 0, 4));
-    stage(w);
+    wait_ready(w);
     let id = key(w, balls[0]);
     assert_eq!(id, key(w, balls[1]));
     for e in balls {
@@ -862,7 +866,8 @@ fn site_maintenance_population_limit() {
     // Retained holes still count against the fixture limit. Retire this
     // occupancy instead of claiming that a smaller count frees capacity.
     assert!(!maintenance::supported(
-        &w.resource::<Sites>().spaces[0].trees
+        &w.resource::<Sites>().spaces[0].trees,
+        None
     ));
 }
 
@@ -901,4 +906,215 @@ fn site_sweep_child_binding() {
     let trace = &app.world().resource::<routing::Sweeps>().0;
     assert_eq!(trace[0].1, [0, 2, 2, 0]);
     assert_eq!(trace[0].2, Some((child, target)));
+}
+
+fn self_link(moving: bool) {
+    let (mut app, [a, b]) = combined(true);
+    let w = app.world_mut();
+    let target = wall(w, a, 0.5, 2.);
+    wall(w, b, 0., 2.);
+    let body = bullet(w, a);
+    let eye = caster(w, a);
+    w.flush();
+    let e = if moving { body } else { target };
+    let kind = if moving { Kind::Dynamic } else { Kind::Static };
+    let attached = |w: &World| {
+        assert_eq!(w.get::<ColliderOf>(e).unwrap().body, e);
+        assert_eq!(&**w.get::<RigidBodyColliders>(e).unwrap(), &[e]);
+        check(w, a, e, kind, Some(e));
+    };
+    attached(w);
+    let original = w.resource::<Sites>().live[&e];
+    w.entity_mut(e).remove::<ColliderOf>();
+    w.flush();
+    assert!(w.get::<ColliderOf>(e).is_none());
+    assert!(w.get::<RigidBodyColliders>(e).is_none());
+    assert!(w.get::<Collider>(e).is_some() && w.get::<ColliderDisabled>(e).is_none());
+    assert_eq!(Kind::from_body(w.get::<RigidBody>(e).copied()), kind);
+    assert_eq!(w.get::<Site>(e), Some(&a));
+    assert_eq!(w.get::<Mass>(body).unwrap().0, 1.);
+    assert_eq!(w.get::<LinearVelocity>(body).unwrap().0, Vector::X * 128.);
+    check(w, a, e, Kind::Standalone, None);
+    let standalone = Key::new(ProxyId::new(0), Kind::Standalone);
+    assert_eq!(key(w, e), standalone);
+    assert_eq!(
+        w.resource::<Sites>().live[&e],
+        Admission {
+            key: standalone,
+            ..original
+        }
+    );
+    assert!(!available(w, a));
+    let start = w.resource::<Time<Physics>>().elapsed();
+    app.update();
+    let w = app.world_mut();
+    let elapsed = w.resource::<Time<Physics>>().elapsed();
+    let x = w.get::<Position>(body).unwrap().0.x;
+    let direct = available(w, a);
+    eprintln!(
+        "{kind:?} {:?} -> {standalone:?}, time {start:?} -> {elapsed:?}, x {x}, sweeps {:?}, jobs {:?}, rays {}, direct {direct}",
+        original.key,
+        w.resource::<routing::Sweeps>().0,
+        totals(w),
+        w.get::<RayHits>(eye).unwrap().len()
+    );
+    assert_eq!((elapsed, x), (start, -1.));
+    assert_eq!(w.get::<LinearVelocity>(body).unwrap().0, Vector::X * 128.);
+    assert!(w.resource::<ContactGraph>().active_pairs().is_empty());
+    assert!(w.resource::<routing::Sweeps>().0.is_empty());
+    assert_eq!(totals(w), (0, 0, 0, 0));
+    check_caster(w, eye, None);
+    assert!(!direct);
+    w.entity_mut(e).insert(ColliderOf { body: e });
+    w.flush();
+    attached(w);
+    assert_eq!(w.resource::<Sites>().live[&e], original);
+    assert!(!available(w, a));
+    let empty = Entity::PLACEHOLDER;
+    let repaired = record_flights(app, &[1], [empty, target], [empty, body]);
+    assert_eq!(repaired, flights(false, &[1], true));
+}
+
+#[test]
+fn site_sweep_missing_mover_link() {
+    self_link(true);
+}
+
+#[test]
+fn site_sweep_missing_wall_link() {
+    self_link(false);
+}
+
+#[derive(Resource, Default, Debug, PartialEq)]
+struct CheckCounts {
+    complete: usize,
+    participants: usize,
+    // Admission binding checks, native proxy slots and native leaves.
+    local: [[usize; 3]; 2],
+}
+
+fn take_checks(c: &routing::Checks) -> CheckCounts {
+    CheckCounts {
+        complete: c.complete.swap(0, Ordering::Relaxed),
+        participants: c.participants.swap(0, Ordering::Relaxed),
+        local: c
+            .spaces
+            .each_ref()
+            .map(|s| [&s.bindings, &s.slots, &s.leaves].map(|n| n.swap(0, Ordering::Relaxed))),
+    }
+}
+
+#[test]
+fn site_sweep_request_access() {
+    let (mut app, [a, b]) = combined(true);
+    app.init_resource::<routing::Checks>()
+        .init_resource::<CheckCounts>()
+        .add_systems(
+            PhysicsSchedule,
+            (|checks: Res<routing::Checks>, mut step: ResMut<CheckCounts>| {
+                *step = take_checks(&checks)
+            })
+                .in_set(PhysicsStepSystems::Last),
+        );
+    let target = wall(app.world_mut(), a, 2., 2.);
+    let eye = caster(app.world_mut(), a);
+    let mut distances = None;
+    for peer in [false, true] {
+        if peer {
+            let other = wall(app.world_mut(), b, 1., 2.);
+            assert_eq!(key(app.world(), target), key(app.world(), other));
+        }
+        app.update();
+        let w = app.world_mut();
+        check_caster(w, eye, Some(target));
+        let hits = (
+            w.get::<RayHits>(eye).unwrap()[0].distance,
+            w.get::<ShapeHits>(eye).unwrap()[0].distance,
+        );
+        if let Some(previous) = distances.replace(hits) {
+            assert_eq!(hits, previous);
+        }
+        let scheduled = take_checks(w.resource());
+        let scheduled_visits = visits(w);
+        let direct = w
+            .run_system_once(move |mut m: MoveAndSlide| {
+                m.at_site(a, |m| {
+                    m.spatial_query
+                        .cast_ray(RVector::ZERO, Dir::X, 4., true, &default())
+                        .unwrap()
+                })
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!((direct.entity, direct.distance), (target, 2.));
+        let scoped = take_checks(w.resource());
+        let scoped_visits = visits(w);
+        let stale = Site { generation: 0, ..a };
+        let result = w
+            .run_system_once(move |mut m: MoveAndSlide| m.at_site(stale, |_| panic!("stale grant")))
+            .unwrap();
+        assert!(result.is_none());
+        let denied = take_checks(w.resource());
+        let step = w.resource::<CheckCounts>();
+        eprintln!(
+            "peer {peer}, step {step:?}, scheduled {scheduled:?} {scheduled_visits:?}, direct {scoped:?} {scoped_visits:?}, stale {denied:?}"
+        );
+        assert!(step.complete >= 2);
+        assert_eq!(step.local[1][2] > 0, peer);
+        assert_eq!(scheduled_visits, [8, 0]);
+        assert_eq!(scoped_visits, [4, 0]);
+        assert_eq!(visits(w), [0, 0]);
+        // Only ECS participant coverage scales with the peer population.
+        let participants = 1 + usize::from(peer);
+        assert_eq!(
+            scheduled,
+            CheckCounts {
+                complete: 0,
+                participants: 2 * participants,
+                local: [[2; 3], [0; 3]]
+            }
+        );
+        assert_eq!(
+            scoped,
+            CheckCounts {
+                complete: 0,
+                participants,
+                local: [[1; 3], [0; 3]]
+            }
+        );
+        assert_eq!(denied, CheckCounts::default());
+    }
+}
+
+#[test]
+fn site_maintenance_worker_poll() {
+    let (mut app, [a, _]) = held();
+    let w = app.world_mut();
+    let targets = [2., 4., 6.].map(|x| wall(w, a, x, 1.));
+    let eye = caster(w, a);
+    app.update();
+    let w = app.world();
+    assert_eq!(totals(w), (1, 0, 0, 1));
+    wait_ready(w);
+    let space = &w.resource::<Sites>().spaces[0];
+    let k = Kind::Static as usize;
+    assert_eq!(space.inputs[k].dirty.len(), targets.len());
+    let before = space.trees.static_tree.bvh.nodes.as_ptr();
+    check_caster(w, eye, Some(targets[0]));
+    app.world_mut().resource_mut::<Jobs>().hold = false;
+    for install in [true, false] {
+        app.update();
+        let w = app.world();
+        assert_eq!(totals(w), (1, 1, 0, 0));
+        let jobs = w.resource::<Jobs>();
+        assert_eq!(jobs.delivered_bytes > 0, install);
+        let space = &w.resource::<Sites>().spaces[0];
+        assert_ne!(space.trees.static_tree.bvh.nodes.as_ptr(), before);
+        assert!(space.inputs[k].dirty.is_empty());
+        assert!(pending(space).is_empty());
+        check_caster(w, eye, Some(targets[0]));
+        for e in targets {
+            bounds(w, 0, e);
+        }
+    }
 }

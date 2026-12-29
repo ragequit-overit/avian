@@ -1,13 +1,30 @@
 //! Closed test composition. Check all retained slots on entry, including
 //! stationary targets. An invalid target must not turn a sweep into a miss.
 use super::*;
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicUsize, Ordering};
+
+// Optional passive probes at the validation sites. Traversal has its
+// own counter in Space, after selection has succeeded.
+#[derive(Resource, Default)]
+pub(super) struct Checks {
+    pub complete: AtomicUsize,
+    pub participants: AtomicUsize,
+    pub spaces: [Lookups; 2],
+}
+
+#[derive(Default)]
+pub(super) struct Lookups {
+    pub bindings: AtomicUsize,
+    pub slots: AtomicUsize,
+    pub leaves: AtomicUsize,
+}
 
 #[derive(Resource)]
 pub(crate) struct ClosedStep;
 
 #[derive(SystemParam)]
 struct Authority<'w, 's> {
+    checks: Option<Res<'w, Checks>>,
     bindings: Bindings<'w, 's>,
     enabled: Query<'w, 's, Entity>,
     participants: Query<
@@ -34,21 +51,53 @@ struct Authority<'w, 's> {
 }
 
 impl Authority<'_, '_> {
+    fn lookups(&self, sites: &Sites, space: &Space) -> Option<&Lookups> {
+        let checks = self.checks.as_ref()?;
+        let i = sites
+            .spaces
+            .iter()
+            .position(|s| core::ptr::eq(s, space))
+            .unwrap();
+        Some(&checks.spaces[i])
+    }
+
     // Automatic CCD can move an unpaired body. Check enabled participants
     // too, even if publication failed before obtaining a native key.
-    fn complete(&self, sites: &Sites) -> bool {
+    fn links(&self, sites: &Sites, scope: Option<Site>) -> bool {
+        // Coverage needs ECS metadata even for entities missing from
+        // admissions. A retained peer may also have been retagged into
+        // the requested space. Never dereference its key here.
         self.participants.iter().all(|(e, attachment)| {
-            sites.live.get(&e).is_some_and(|a| {
-                sites.spaces.iter().any(|s| s.id == Some(a.site))
-                    && attachment.is_none_or(|c| {
-                        c.body == a.owner
-                            && self
-                                .attached
-                                .get(c.body)
-                                .is_ok_and(|(_, list)| list.contains(&e))
-                    })
-            })
+            if let Some(checks) = &self.checks {
+                checks.participants.fetch_add(1, Ordering::Relaxed);
+            }
+            let Some(a) = sites.live.get(&e) else {
+                return false;
+            };
+            if scope.is_some_and(|site| a.site != site) {
+                return resolve(&self.bindings, e, a.key, Membership::Current) == Some(*a);
+            }
+            if !sites.spaces.iter().any(|s| s.id == Some(a.site)) {
+                return false;
+            }
+            match attachment {
+                Some(c) => {
+                    c.body == a.owner
+                        && self
+                            .attached
+                            .get(c.body)
+                            .is_ok_and(|(_, list)| list.contains(&e))
+                }
+                // A body with its own enabled shape requires the self
+                // relationship, even if the last reverse list just vanished.
+                None => !self.bodies.contains(e),
+            }
         }) && self.attached.iter().all(|(owner, list)| {
+            if let Some(site) = scope
+                && self.bindings.get(owner).unwrap().0 != Some(&site)
+            {
+                return true;
+            }
             list.iter().all(|e| {
                 self.participants
                     .get(e)
@@ -61,10 +110,14 @@ impl Authority<'_, '_> {
         let Some(site) = space.id else { return false };
         // The live admissions and native slots must agree in both
         // directions, including keys still pending from the solver.
+        let checks = self.lookups(sites, space);
         let mut residents = 0;
         self.enabled.contains(site.root)
             && sites.live.values().filter(|a| a.site == site).all(|a| {
                 residents += 1;
+                if let Some(c) = checks {
+                    c.bindings.fetch_add(1, Ordering::Relaxed);
+                }
                 let Ok((&key, layers, sensor, events, hooks)) = self.colliders.get(a.collider)
                 else {
                     return false;
@@ -75,6 +128,9 @@ impl Authority<'_, '_> {
                     || resolve(&self.bindings, a.collider, key, Membership::Current) != Some(*a)
                 {
                     return false;
+                }
+                if let Some(c) = checks {
+                    c.slots.fetch_add(1, Ordering::Relaxed);
                 }
                 let Some(proxy) = space.trees.get_proxy(key) else {
                     return false;
@@ -100,11 +156,12 @@ impl Authority<'_, '_> {
                     .iter_trees()
                     .map(|t| t.proxies.len())
                     .sum::<usize>()
-            && space
-                .moves
-                .proxies()
-                .iter()
-                .all(|&key| space.trees.get_proxy(key).is_some())
+            && space.moves.proxies().iter().all(|&key| {
+                if let Some(c) = checks {
+                    c.slots.fetch_add(1, Ordering::Relaxed);
+                }
+                space.trees.get_proxy(key).is_some()
+            })
     }
 }
 
@@ -213,13 +270,17 @@ impl Reads<'_, '_> {
         !space.retry && self.authority.valid(&self.sites, space)
     }
 
+    fn searchable(&self, space: &Space) -> bool {
+        self.ready(space)
+            && maintenance::supported(&space.trees, self.authority.lookups(&self.sites, space))
+    }
+
     fn complete(&self) -> bool {
-        self.authority.complete(&self.sites)
-            && self
-                .sites
-                .spaces
-                .iter()
-                .all(|s| self.ready(s) && maintenance::supported(&s.trees))
+        if let Some(checks) = &self.authority.checks {
+            checks.complete.fetch_add(1, Ordering::Relaxed);
+        }
+        self.authority.links(&self.sites, None)
+            && self.sites.spaces.iter().all(|s| self.searchable(s))
     }
 
     pub(crate) fn sweep(&self, body: Entity, list: &RigidBodyColliders) -> Option<&ColliderTrees> {
@@ -319,22 +380,20 @@ pub(crate) struct Selection<'w, 's> {
 impl Selection<'_, '_> {
     fn enter(&mut self, site: Site) -> bool {
         *self.selected = None;
-        if self.reads.sites.awaiting_refit
-            || (self.reads.maintenance.is_some() && !self.reads.complete())
-        {
+        let reads = &self.reads;
+        if reads.sites.awaiting_refit {
             return false;
         }
-        if self
-            .reads
-            .sites
-            .spaces
-            .iter()
-            .any(|s| s.id == Some(site) && self.reads.ready(s))
-        {
-            *self.selected = Some(site);
-            return true;
-        }
-        false
+        let Some(space) = reads.sites.spaces.iter().find(|s| s.id == Some(site)) else {
+            return false;
+        };
+        let ready = if reads.maintenance.is_some() {
+            reads.authority.links(&reads.sites, Some(site)) && reads.searchable(space)
+        } else {
+            reads.ready(space)
+        };
+        *self.selected = ready.then_some(site);
+        ready
     }
 
     pub(crate) fn caster(&mut self, entity: Entity) -> bool {
