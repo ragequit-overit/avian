@@ -19,7 +19,7 @@ use bevy::{
         change_detection::Tick,
         entity_disabling::Disabled,
         query::QueryFilter,
-        system::{StaticSystemParam, SystemChangeTick},
+        system::{StaticSystemParam, SystemChangeTick, SystemParam, SystemParamItem},
     },
     platform::collections::HashMap,
     prelude::*,
@@ -65,6 +65,151 @@ impl<C: AnyCollider> Plugin for ColliderTreeUpdatePlugin<C> {
                 .before(PhysicsStepSystems::Last),
         );
 
+        Self::register_observers::<Ordinary>(app);
+    }
+}
+
+#[cfg(all(test, feature = "default-collider"))]
+mod site_admission;
+
+// Both the tree set and its local movement records must be selected before
+// removing an old proxy, even when the replacement changes tree type.
+trait Storage: 'static {
+    type Trees: SystemParam + 'static;
+    type Moves: SystemParam + 'static;
+
+    // A withdrawal (no replacement) can outlive the collider's owner data.
+    fn select<'a>(
+        trees: &'a mut SystemParamItem<Self::Trees>,
+        moves: &'a mut SystemParamItem<Self::Moves>,
+        collider: Entity,
+        key: ColliderTreeProxyKey,
+        replacement: Change,
+    ) -> Option<Writer<'a, impl FnMut(ColliderTreeProxyKey, &ColliderTrees, &MovedProxies)>>;
+
+    fn publish(
+        trees: &mut SystemParamItem<Self::Trees>,
+        moves: &mut SystemParamItem<Self::Moves>,
+        key: Mut<ColliderTreeProxyKey>,
+        kind: ColliderTreeType,
+        aabb: &EnlargedAabb,
+        proxy: ColliderTreeProxy,
+    ) {
+        if let Some(writer) = Self::select(
+            trees,
+            moves,
+            proxy.collider,
+            *key,
+            Change::Publish(proxy.body),
+        ) {
+            writer.publish(key, kind, Aabb::from(aabb.get()), proxy);
+        }
+    }
+
+    // Metadata edits need no access to movement records.
+    fn proxy_mut<'a>(
+        trees: &'a mut SystemParamItem<Self::Trees>,
+        collider: Entity,
+        key: ColliderTreeProxyKey,
+    ) -> Option<&'a mut ColliderTreeProxy>;
+}
+
+enum Change {
+    // Only the multi-site selector needs to verify the proposed attachment.
+    #[cfg_attr(not(all(test, feature = "default-collider")), allow(dead_code))]
+    Publish(Option<Entity>),
+    Withdraw,
+}
+
+struct Ordinary;
+
+impl Storage for Ordinary {
+    type Trees = ResMut<'static, ColliderTrees>;
+    type Moves = ResMut<'static, MovedProxies>;
+
+    #[inline]
+    fn select<'a>(
+        trees: &'a mut SystemParamItem<Self::Trees>,
+        moves: &'a mut SystemParamItem<Self::Moves>,
+        _: Entity,
+        _: ColliderTreeProxyKey,
+        _: Change,
+    ) -> Option<Writer<'a, impl FnMut(ColliderTreeProxyKey, &ColliderTrees, &MovedProxies)>> {
+        Some(Writer {
+            trees,
+            moves,
+            record: |_, _: &ColliderTrees, _: &MovedProxies| {},
+        })
+    }
+
+    #[inline]
+    fn proxy_mut<'a>(
+        trees: &'a mut SystemParamItem<Self::Trees>,
+        collider: Entity,
+        key: ColliderTreeProxyKey,
+    ) -> Option<&'a mut ColliderTreeProxy> {
+        trees.get_proxy_mut(key).filter(|p| p.collider == collider)
+    }
+}
+
+struct Writer<'a, F> {
+    trees: &'a mut ColliderTrees,
+    moves: &'a mut MovedProxies,
+    record: F,
+}
+
+impl<F: FnMut(ColliderTreeProxyKey, &ColliderTrees, &MovedProxies)> Writer<'_, F> {
+    fn withdraw(&mut self, collider: Entity, key: &mut ColliderTreeProxyKey) -> bool {
+        let tree = self.trees.tree_for_type_mut(key.tree_type());
+        if tree
+            .get_proxy(key.id())
+            .is_none_or(|p| p.collider != collider)
+        {
+            return false;
+        }
+        tree.remove_proxy(key.id());
+        self.moves.remove(key);
+        *key = ColliderTreeProxyKey::PLACEHOLDER;
+        (self.record)(*key, self.trees, self.moves);
+        true
+    }
+
+    fn publish(
+        mut self,
+        mut key: Mut<ColliderTreeProxyKey>,
+        kind: ColliderTreeType,
+        aabb: Aabb,
+        proxy: ColliderTreeProxy,
+    ) {
+        if *key != ColliderTreeProxyKey::PLACEHOLDER {
+            if key.tree_type() == kind {
+                let tree = self.trees.tree_for_type_mut(kind);
+                let Some(old) = tree
+                    .get_proxy_mut(key.id())
+                    .filter(|p| p.collider == proxy.collider)
+                else {
+                    return;
+                };
+                *old = proxy;
+                tree.resize_proxy_aabb(key.id(), aabb);
+                self.moves.insert(*key);
+                tree.moved_proxies.push(key.id());
+                (self.record)(*key, self.trees, self.moves);
+                return;
+            }
+            if !self.withdraw(proxy.collider, &mut key) {
+                return;
+            }
+        }
+        let id = self.trees.tree_for_type_mut(kind).add_proxy(aabb, proxy);
+        *key = ColliderTreeProxyKey::new(id, kind);
+        self.moves.insert(*key);
+        (self.record)(*key, self.trees, self.moves);
+    }
+}
+
+impl<C: AnyCollider> ColliderTreeUpdatePlugin<C> {
+    fn register_observers<S: Storage>(app: &mut App) {
         // Initialize `ColliderAabb` for colliders.
         app.add_observer(
             |trigger: On<Add<C>>,
@@ -128,14 +273,16 @@ impl<C: AnyCollider> Plugin for ColliderTreeUpdatePlugin<C> {
         // 11. On replace `RigidBodyDisabled`, set/unset proxy flag.
 
         // Case 1
-        app.add_observer(add_to_tree_on::<Insert<(C, ColliderOf)>, Without<ColliderDisabled>>);
+        app.add_observer(
+            add_to_tree_on::<S, Insert<(C, ColliderOf)>, (With<C>, Without<ColliderDisabled>)>,
+        );
 
         // Case 2
         // Note: We also include disabled entities here for the edge case where
         //       we despawn a disabled collider, which causes Case 4 to trigger first.
         //       Ideally Case 4 would not trigger for despawned entities.
         // TODO: Clean up the edge case described above.
-        app.add_observer(remove_from_tree_on::<Remove<C>, Allow<Disabled>>);
+        app.add_observer(remove_from_tree_on::<S, Remove<C>, Allow<Disabled>>);
 
         // Case 3
         app.add_observer(
@@ -151,12 +298,12 @@ impl<C: AnyCollider> Plugin for ColliderTreeUpdatePlugin<C> {
                 ),
                 (With<C>, Without<ColliderDisabled>),
             >,
-             mut trees: ResMut<ColliderTrees>,
-             mut moved_proxies: ResMut<MovedProxies>| {
+             mut trees: StaticSystemParam<S::Trees>,
+             mut moved_proxies: StaticSystemParam<S::Moves>| {
                 let entity = trigger.entity;
 
                 let Ok((
-                    mut proxy_key,
+                    proxy_key,
                     enlarged_aabb,
                     layers,
                     is_sensor,
@@ -167,14 +314,9 @@ impl<C: AnyCollider> Plugin for ColliderTreeUpdatePlugin<C> {
                     return;
                 };
 
-                // Remove the proxy from its current tree.
-                let tree = trees.tree_for_type_mut(proxy_key.tree_type());
-                if tree.remove_proxy(proxy_key.id()).is_none() {
+                if *proxy_key == ColliderTreeProxyKey::PLACEHOLDER {
                     return;
                 }
-                moved_proxies.remove(&proxy_key);
-
-                // If the collider still exists, move it to the standalone tree.
                 let proxy = ColliderTreeProxy {
                     collider: entity,
                     body: None,
@@ -187,31 +329,33 @@ impl<C: AnyCollider> Plugin for ColliderTreeUpdatePlugin<C> {
                     ),
                 };
 
-                let standalone_tree = &mut trees.standalone_tree;
-                let proxy_id = standalone_tree.add_proxy(Aabb::from(enlarged_aabb.get()), proxy);
-                let new_proxy_key =
-                    ColliderTreeProxyKey::new(proxy_id, ColliderTreeType::Standalone);
-
-                // Store the new proxy key.
-                *proxy_key = new_proxy_key;
-
-                // Mark the proxy as moved.
-                moved_proxies.insert(new_proxy_key);
+                S::publish(
+                    &mut trees,
+                    &mut moved_proxies,
+                    proxy_key,
+                    ColliderTreeType::Standalone,
+                    enlarged_aabb,
+                    proxy,
+                );
             },
         );
 
         // Cases 4
         // Note: We use `Discard` here to run before Case 2.
         app.add_observer(
-            add_to_tree_on::<Discard<Disabled>, (Without<ColliderDisabled>, Allow<Disabled>)>,
+            add_to_tree_on::<
+                S,
+                Discard<Disabled>,
+                (With<C>, Without<ColliderDisabled>, Allow<Disabled>),
+            >,
         );
-        app.add_observer(add_to_tree_on::<Discard<ColliderDisabled>, ()>);
+        app.add_observer(add_to_tree_on::<S, Discard<ColliderDisabled>, With<C>>);
 
         // Case 5
         app.add_observer(
-            remove_from_tree_on::<Add<Disabled>, (Without<ColliderDisabled>, Allow<Disabled>)>,
+            remove_from_tree_on::<S, Add<Disabled>, (Without<ColliderDisabled>, Allow<Disabled>)>,
         );
-        app.add_observer(remove_from_tree_on::<Add<ColliderDisabled>, ()>);
+        app.add_observer(remove_from_tree_on::<S, Add<ColliderDisabled>, ()>);
 
         // Case 6
         app.add_observer(
@@ -228,8 +372,8 @@ impl<C: AnyCollider> Plugin for ColliderTreeUpdatePlugin<C> {
                 ),
                 Without<ColliderDisabled>,
             >,
-             mut trees: ResMut<ColliderTrees>,
-             mut moved_proxies: ResMut<MovedProxies>| {
+             mut trees: StaticSystemParam<S::Trees>,
+             mut moved_proxies: StaticSystemParam<S::Moves>| {
                 let entity = trigger.entity;
 
                 let Ok((new_rb, body_colliders, is_body_disabled)) = body_query.get(entity) else {
@@ -239,7 +383,7 @@ impl<C: AnyCollider> Plugin for ColliderTreeUpdatePlugin<C> {
                 for collider_entity in body_colliders.iter() {
                     let Ok((
                         enlarged_aabb,
-                        mut proxy_key,
+                        proxy_key,
                         layers,
                         is_sensor,
                         has_contact_events,
@@ -252,18 +396,11 @@ impl<C: AnyCollider> Plugin for ColliderTreeUpdatePlugin<C> {
                     let new_tree_type = ColliderTreeType::from_body(Some(*new_rb));
 
                     if new_tree_type == proxy_key.tree_type() {
-                        // No tree change.
                         break;
                     }
-
-                    // Remove the old proxy from its current tree.
-                    let old_tree = trees.tree_for_type_mut(proxy_key.tree_type());
-                    old_tree.remove_proxy(proxy_key.id());
-                    moved_proxies.remove(&proxy_key);
-
-                    // Insert the proxy into the new tree.
-                    let enlarged_aabb = Aabb::from(enlarged_aabb.get());
-
+                    if *proxy_key == ColliderTreeProxyKey::PLACEHOLDER {
+                        continue;
+                    }
                     let proxy = ColliderTreeProxy {
                         collider: collider_entity,
                         body: Some(entity),
@@ -276,15 +413,14 @@ impl<C: AnyCollider> Plugin for ColliderTreeUpdatePlugin<C> {
                         ),
                     };
 
-                    let new_tree = trees.tree_for_type_mut(new_tree_type);
-                    let proxy_id = new_tree.add_proxy(enlarged_aabb, proxy);
-                    let new_proxy_key = ColliderTreeProxyKey::new(proxy_id, new_tree_type);
-
-                    // Store the new proxy key.
-                    *proxy_key = new_proxy_key;
-
-                    // Mark the proxy as moved.
-                    moved_proxies.insert(new_proxy_key);
+                    S::publish(
+                        &mut trees,
+                        &mut moved_proxies,
+                        proxy_key,
+                        new_tree_type,
+                        enlarged_aabb,
+                        proxy,
+                    );
                 }
             },
         );
@@ -293,17 +429,15 @@ impl<C: AnyCollider> Plugin for ColliderTreeUpdatePlugin<C> {
         app.add_observer(
             |trigger: On<Add<Sensor>>,
              mut collider_query: Query<&ColliderTreeProxyKey, Without<ColliderDisabled>>,
-             mut trees: ResMut<ColliderTrees>| {
+             mut trees: StaticSystemParam<S::Trees>| {
                 let entity = trigger.entity;
 
                 let Ok(proxy_key) = collider_query.get_mut(entity) else {
                     return;
                 };
 
-                let tree = trees.tree_for_type_mut(proxy_key.tree_type());
-
                 // Set sensor flag.
-                if let Some(proxy) = tree.get_proxy_mut(proxy_key.id()) {
+                if let Some(proxy) = S::proxy_mut(&mut trees, entity, *proxy_key) {
                     proxy.flags.insert(ColliderTreeProxyFlags::SENSOR);
                 }
             },
@@ -313,17 +447,15 @@ impl<C: AnyCollider> Plugin for ColliderTreeUpdatePlugin<C> {
         app.add_observer(
             |trigger: On<Remove<Sensor>>,
              mut collider_query: Query<&ColliderTreeProxyKey, Without<ColliderDisabled>>,
-             mut trees: ResMut<ColliderTrees>| {
+             mut trees: StaticSystemParam<S::Trees>| {
                 let entity = trigger.entity;
 
                 let Ok(proxy_key) = collider_query.get_mut(entity) else {
                     return;
                 };
 
-                let tree = trees.tree_for_type_mut(proxy_key.tree_type());
-
                 // Unset sensor flag.
-                if let Some(proxy) = tree.get_proxy_mut(proxy_key.id()) {
+                if let Some(proxy) = S::proxy_mut(&mut trees, entity, *proxy_key) {
                     proxy.flags.remove(ColliderTreeProxyFlags::SENSOR);
                 }
             },
@@ -336,17 +468,15 @@ impl<C: AnyCollider> Plugin for ColliderTreeUpdatePlugin<C> {
                 (&ColliderTreeProxyKey, Option<&CollisionLayers>),
                 Without<ColliderDisabled>,
             >,
-             mut trees: ResMut<ColliderTrees>| {
+             mut trees: StaticSystemParam<S::Trees>| {
                 let entity = trigger.entity;
 
                 let Ok((proxy_key, layers)) = collider_query.get_mut(entity) else {
                     return;
                 };
 
-                let tree = trees.tree_for_type_mut(proxy_key.tree_type());
-
                 // Update layers.
-                if let Some(proxy) = tree.get_proxy_mut(proxy_key.id()) {
+                if let Some(proxy) = S::proxy_mut(&mut trees, entity, *proxy_key) {
                     proxy.layers = layers.copied().unwrap_or_default();
                 }
             },
@@ -359,17 +489,15 @@ impl<C: AnyCollider> Plugin for ColliderTreeUpdatePlugin<C> {
                 (&ColliderTreeProxyKey, Option<&ActiveCollisionHooks>),
                 Without<ColliderDisabled>,
             >,
-             mut trees: ResMut<ColliderTrees>| {
+             mut trees: StaticSystemParam<S::Trees>| {
                 let entity = trigger.entity;
 
                 let Ok((proxy_key, active_hooks)) = collider_query.get_mut(entity) else {
                     return;
                 };
 
-                let tree = trees.tree_for_type_mut(proxy_key.tree_type());
-
                 // Update active hooks flags.
-                if let Some(proxy) = tree.get_proxy_mut(proxy_key.id()) {
+                if let Some(proxy) = S::proxy_mut(&mut trees, entity, *proxy_key) {
                     proxy.flags.set(
                         ColliderTreeProxyFlags::CUSTOM_FILTER,
                         active_hooks
@@ -384,7 +512,7 @@ impl<C: AnyCollider> Plugin for ColliderTreeUpdatePlugin<C> {
             |trigger: On<Discard<RigidBodyDisabled>>,
              body_query: Query<(&RigidBodyColliders, Has<RigidBodyDisabled>)>,
              mut collider_query: Query<&ColliderTreeProxyKey, Without<ColliderDisabled>>,
-             mut trees: ResMut<ColliderTrees>| {
+             mut trees: StaticSystemParam<S::Trees>| {
                 let entity = trigger.entity;
 
                 let Ok((body_colliders, is_body_disabled)) = body_query.get(entity) else {
@@ -396,10 +524,8 @@ impl<C: AnyCollider> Plugin for ColliderTreeUpdatePlugin<C> {
                         continue;
                     };
 
-                    let tree = trees.tree_for_type_mut(proxy_key.tree_type());
-
                     // Update body disabled flag.
-                    if let Some(proxy) = tree.get_proxy_mut(proxy_key.id()) {
+                    if let Some(proxy) = S::proxy_mut(&mut trees, collider_entity, *proxy_key) {
                         proxy
                             .flags
                             .set(ColliderTreeProxyFlags::BODY_DISABLED, is_body_disabled);
@@ -411,7 +537,7 @@ impl<C: AnyCollider> Plugin for ColliderTreeUpdatePlugin<C> {
 }
 
 /// Adds a collider to the appropriate collider tree when the event `E` is triggered.
-fn add_to_tree_on<E: EventPattern<Event: EntityEvent>, F: QueryFilter>(
+fn add_to_tree_on<S: Storage, E: EventPattern<Event: EntityEvent>, F: QueryFilter>(
     trigger: On<E>,
     body_query: Query<(&RigidBody, Has<RigidBodyDisabled>), Allow<Disabled>>,
     mut collider_query: Query<
@@ -427,15 +553,15 @@ fn add_to_tree_on<E: EventPattern<Event: EntityEvent>, F: QueryFilter>(
         ),
         F,
     >,
-    mut trees: ResMut<ColliderTrees>,
-    mut moved_proxies: ResMut<MovedProxies>,
+    mut trees: StaticSystemParam<S::Trees>,
+    mut moved_proxies: StaticSystemParam<S::Moves>,
 ) {
     let entity = trigger.event_target();
 
     let Ok((
         collider_of,
         enlarged_aabb,
-        mut proxy_key,
+        proxy_key,
         layers,
         is_sensor,
         has_contact_events,
@@ -472,43 +598,22 @@ fn add_to_tree_on<E: EventPattern<Event: EntityEvent>, F: QueryFilter>(
         ),
     };
 
-    // Remove the old proxy if it exists.
-    if *proxy_key != ColliderTreeProxyKey::PLACEHOLDER {
-        let old_tree_type = proxy_key.tree_type();
-        let old_tree = trees.tree_for_type_mut(old_tree_type);
-
-        // If the collider is already in the right tree, update the existing proxy in place.
-        if old_tree_type == tree_type
-            && let Some(old_proxy) = old_tree.get_proxy_mut(proxy_key.id())
-        {
-            *old_proxy = proxy;
-            old_tree.resize_proxy_aabb(proxy_key.id(), Aabb::from(enlarged_aabb.get()));
-            moved_proxies.insert(*proxy_key);
-            old_tree.moved_proxies.push(proxy_key.id());
-            return;
-        }
-
-        old_tree.remove_proxy(proxy_key.id());
-        moved_proxies.remove(&proxy_key);
-    }
-
-    // Insert the proxy into the appropriate tree.
-    let tree = trees.tree_for_type_mut(tree_type);
-    let proxy_id = tree.add_proxy(Aabb::from(enlarged_aabb.get()), proxy);
-
-    // Store the proxy key.
-    *proxy_key = ColliderTreeProxyKey::new(proxy_id, tree_type);
-
-    // Mark the proxy as moved.
-    moved_proxies.insert(*proxy_key);
+    S::publish(
+        &mut trees,
+        &mut moved_proxies,
+        proxy_key,
+        tree_type,
+        enlarged_aabb,
+        proxy,
+    );
 }
 
 /// Removes a collider from its collider tree when the event `E` is triggered.
-fn remove_from_tree_on<E: EventPattern<Event: EntityEvent>, F: QueryFilter>(
+fn remove_from_tree_on<S: Storage, E: EventPattern<Event: EntityEvent>, F: QueryFilter>(
     trigger: On<E>,
     mut collider_query: Query<&mut ColliderTreeProxyKey, F>,
-    mut trees: ResMut<ColliderTrees>,
-    mut moved_proxies: ResMut<MovedProxies>,
+    mut trees: StaticSystemParam<S::Trees>,
+    mut moved_proxies: StaticSystemParam<S::Moves>,
 ) {
     let entity = trigger.event_target();
 
@@ -520,13 +625,15 @@ fn remove_from_tree_on<E: EventPattern<Event: EntityEvent>, F: QueryFilter>(
         return;
     }
 
-    // Remove the proxy from its current tree.
-    let tree = trees.tree_for_type_mut(proxy_key.tree_type());
-    tree.remove_proxy(proxy_key.id());
-    moved_proxies.remove(&proxy_key);
-
-    // Invalidate the proxy key.
-    *proxy_key = ColliderTreeProxyKey::PLACEHOLDER;
+    if let Some(mut writer) = S::select(
+        &mut trees,
+        &mut moved_proxies,
+        entity,
+        *proxy_key,
+        Change::Withdraw,
+    ) {
+        writer.withdraw(entity, &mut proxy_key);
+    }
 }
 
 /// A resource for tracking the last system change tick
