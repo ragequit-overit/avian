@@ -3,7 +3,6 @@ use super::*;
 use ColliderTreeProxyFlags as Flags;
 use ColliderTreeProxyKey as Key;
 use ColliderTreeType as Kind;
-use bevy::ecs::entity::EntityHashSet;
 
 #[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
 #[component(immutable)]
@@ -38,8 +37,8 @@ struct Sites {
     generation: u64,
     live: HashMap<Entity, Admission>,
     writes: Vec<Admission>,
+    metadata_writes: usize,
     refusals: Vec<Entity>,
-    despawning: EntityHashSet,
 }
 
 type Bindings<'w, 's> = Query<
@@ -169,6 +168,7 @@ impl Sites {
 impl Storage for Sites {
     type Trees = (ResMut<'static, Sites>, Bindings<'static, 'static>);
     type Moves = ();
+    const MAY_RETRY_BODY_EDIT: bool = true;
 
     fn select<'a>(
         (sites, bindings): &'a mut SystemParamItem<Self::Trees>,
@@ -178,7 +178,6 @@ impl Storage for Sites {
         replacement: Change,
     ) -> Option<Writer<'a, impl FnMut(Key, &ColliderTrees, &MovedProxies)>> {
         let request = match replacement {
-            Change::Publish(_) if sites.despawning.contains(&collider) => return None,
             Change::Publish(body) => resolve(bindings, collider, key).filter(|a| {
                 body.is_none_or(|body| {
                     body == a.owner && matches!(bindings.get(body), Ok((_, _, _, true)))
@@ -192,6 +191,27 @@ impl Storage for Sites {
         sites.writer(collider, request)
     }
 
+    fn validate_body(
+        trees: &mut SystemParamItem<Self::Trees>,
+        body: Entity,
+        colliders: &RigidBodyColliders,
+        key_for: impl Fn(Entity) -> Option<Key>,
+    ) -> bool {
+        for collider in colliders.iter() {
+            let key = key_for(collider).unwrap_or(Key::PLACEHOLDER);
+            if key == Key::PLACEHOLDER && !trees.0.live.contains_key(&collider) {
+                continue;
+            }
+            // Selection performs all admission and slot checks. Dropping
+            // this writer without publishing leaves both indexes untouched.
+            if Self::select(trees, &mut (), collider, key, Change::Publish(Some(body))).is_none() {
+                trees.0.refusals.push(body);
+                return false;
+            }
+        }
+        true
+    }
+
     fn proxy_mut<'a>(
         (sites, bindings): &'a mut SystemParamItem<Self::Trees>,
         collider: Entity,
@@ -201,6 +221,7 @@ impl Storage for Sites {
             return None;
         }
         let (i, _) = sites.validate(collider, resolve(bindings, collider, key))?;
+        sites.metadata_writes += 1;
         sites.spaces[i].trees.get_proxy_mut(key)
     }
 }
@@ -216,17 +237,6 @@ fn setup() -> (App, [Site; 2]) {
         .init_resource::<Sites>()
         .register_required_components_with::<Collider, Key>(|| Key::PLACEHOLDER);
     ColliderTreeUpdatePlugin::<Collider>::register_observers::<Sites>(&mut app);
-    // Despawn precedes Discard. A disappearing disable marker here is not
-    // authorization to re-admit a collider, even temporarily.
-    app.add_observer(
-        |event: On<Despawn<Collider>>, mut sites: ResMut<Sites>, mut commands: Commands| {
-            let entity = event.entity;
-            sites.despawning.insert(entity);
-            commands.queue(move |world: &mut World| {
-                world.resource_mut::<Sites>().despawning.remove(&entity);
-            });
-        },
-    );
     // Tag-only edits do not trigger any of the native collider observers.
     app.add_observer(
         |event: On<Insert<(Site, OwnedBy)>>, bindings: Bindings, mut sites: ResMut<Sites>| {
@@ -525,6 +535,7 @@ fn site_admission_static_resize_and_flags() {
 struct Snapshot {
     live: HashMap<Entity, Admission>,
     writes: usize,
+    metadata_writes: usize,
     proxies: Vec<(
         Site,
         Key,
@@ -543,6 +554,7 @@ fn snapshot(world: &World) -> Snapshot {
     let mut result = Snapshot {
         live: sites.live.clone(),
         writes: sites.writes.len(),
+        metadata_writes: sites.metadata_writes,
         proxies: vec![],
         moves: vec![],
         pending: vec![],
@@ -574,8 +586,8 @@ fn refused(world: &mut World, operation: impl FnOnce(&mut World) -> Entity) {
     let count = world.resource::<Sites>().refusals.len();
     let entity = operation(world);
     world.flush();
-    assert!(world.resource::<Sites>().refusals[count..].contains(&entity));
     assert_eq!(snapshot(world), before);
+    assert!(world.resource::<Sites>().refusals[count..].contains(&entity));
 }
 
 #[test]
@@ -673,25 +685,29 @@ fn site_admission_occupancy_and_stale_cleanup() {
     check(world, b, survivor, Kind::Standalone, None);
 }
 
+fn parity_app(ordinary: bool) -> (App, Option<Site>) {
+    if ordinary {
+        let mut app = App::new();
+        app.init_schedule(PhysicsSchedule)
+            .init_schedule(SubstepSchedule)
+            .add_plugins((
+                ColliderHierarchyPlugin,
+                ColliderBackendPlugin::<Collider>::default(),
+                ColliderTreePlugin::<Collider>::default(),
+            ));
+        (app, None)
+    } else {
+        let (app, [site, _]) = setup();
+        (app, Some(site))
+    }
+}
+
 #[test]
 fn site_admission_ordinary_parity() {
     // Exercise the stock plugin and the same observer sequence without
     // advancing a schedule. Discard observes the pre-removal body flag.
     for ordinary in [true, false] {
-        let (mut app, site) = if ordinary {
-            let mut app = App::new();
-            app.init_schedule(PhysicsSchedule)
-                .init_schedule(SubstepSchedule)
-                .add_plugins((
-                    ColliderHierarchyPlugin,
-                    ColliderBackendPlugin::<Collider>::default(),
-                    ColliderTreePlugin::<Collider>::default(),
-                ));
-            (app, None)
-        } else {
-            let (app, [site, _]) = setup();
-            (app, Some(site))
-        };
+        let (mut app, site) = parity_app(ordinary);
         let world = app.world_mut();
         let e = match site {
             Some(site) => spawn(world, (site, shape(), RigidBody::Dynamic)),
@@ -730,5 +746,222 @@ fn site_admission_ordinary_parity() {
         assert_eq!(key(world, e), Key::PLACEHOLDER);
         world.entity_mut(e).remove::<Disabled>();
         assert_proxy(world, Kind::Standalone, Flags::SENSOR);
+    }
+}
+
+#[test]
+fn site_admission_participation() {
+    for ordinary in [false, true] {
+        for entity_marker in [false, true] {
+            let (mut app, site) = parity_app(ordinary);
+            let world = app.world_mut();
+            let (e, peer) = if let Some(a) = site {
+                let b = world.resource::<Sites>().spaces[1].id.unwrap();
+                (
+                    spawn(world, (a, shape())),
+                    Some((b, spawn(world, (b, shape())))),
+                )
+            } else {
+                (spawn(world, shape()), None)
+            };
+            let initial = key(world, e);
+            let mut previous = None;
+            let mut verify = |world: &mut World, enabled: bool, writes: usize| {
+                world.increment_change_tick();
+                world.flush();
+                let (trees, moves) = if let Some((b, peer)) = peer {
+                    check(world, b, peer, Kind::Standalone, None);
+                    let sites = world.resource::<Sites>();
+                    assert!(sites.refusals.is_empty());
+                    assert_eq!(sites.writes.len(), writes + 1); // includes the peer
+                    assert_eq!(sites.spaces[1].moves.proxies(), &[initial]);
+                    assert_eq!(
+                        &*sites.spaces[1].trees.standalone_tree.moved_proxies,
+                        &[initial.id()]
+                    );
+                    assert_eq!(sites.live.contains_key(&e), enabled);
+                    (&sites.spaces[0].trees, &sites.spaces[0].moves)
+                } else {
+                    // Even a publish immediately undone in the same flush
+                    // would mark these ordinary resources changed.
+                    let ticks = (
+                        world.resource_ref::<ColliderTrees>().last_changed(),
+                        world.resource_ref::<MovedProxies>().last_changed(),
+                    );
+                    if let Some((count, old)) = previous.replace((writes, ticks)) {
+                        assert_eq!(ticks == old, writes == count);
+                    }
+                    (
+                        world.resource::<ColliderTrees>(),
+                        world.resource::<MovedProxies>(),
+                    )
+                };
+                let tree = &trees.standalone_tree;
+                assert_eq!(
+                    key(world, e),
+                    if enabled { initial } else { Key::PLACEHOLDER }
+                );
+                assert_eq!(tree.proxies.len(), usize::from(enabled));
+                assert_eq!(
+                    trees.get_proxy(initial).map(|p| p.collider),
+                    enabled.then_some(e)
+                );
+                assert_eq!(moves.proxies(), enabled.then_some(initial).as_slice());
+                assert_eq!(moves.contains(initial), enabled);
+                assert_eq!(
+                    &*tree.moved_proxies,
+                    enabled.then_some(initial.id()).as_slice()
+                );
+            };
+            verify(world, true, 1);
+            for _ in 0..2 {
+                if entity_marker {
+                    world.commands().entity(e).insert(Disabled);
+                } else {
+                    world.commands().entity(e).insert(ColliderDisabled);
+                }
+                verify(world, false, 2);
+            }
+            world
+                .commands()
+                .entity(e)
+                .insert((Disabled, ColliderDisabled));
+            verify(world, false, 2);
+            if entity_marker {
+                world.commands().entity(e).remove::<Disabled>();
+            } else {
+                world.commands().entity(e).remove::<ColliderDisabled>();
+            }
+            verify(world, false, 2);
+            world
+                .commands()
+                .entity(e)
+                .remove::<(Disabled, ColliderDisabled)>();
+            verify(world, true, 3);
+            world
+                .commands()
+                .entity(e)
+                .insert((Disabled, ColliderDisabled));
+            verify(world, false, 4);
+            world
+                .commands()
+                .entity(e)
+                .remove::<(Disabled, ColliderDisabled)>();
+            verify(world, true, 5);
+            if entity_marker {
+                world.commands().entity(e).insert(Disabled);
+            } else {
+                world.commands().entity(e).insert(ColliderDisabled);
+            }
+            verify(world, false, 6);
+            world
+                .commands()
+                .entity(e)
+                .remove::<(Collider, Disabled, ColliderDisabled)>();
+            verify(world, false, 6);
+        }
+    }
+}
+
+#[test]
+fn site_admission_body_migration_is_atomic() {
+    body_retry(BodyEdit::Migrate);
+    body_retry(BodyEdit::MigrateAfterRefresh);
+}
+
+#[test]
+fn site_admission_body_flags_are_atomic() {
+    body_retry(BodyEdit::SetFlag);
+}
+
+enum BodyEdit {
+    Migrate,
+    MigrateAfterRefresh,
+    SetFlag,
+}
+
+fn body_retry(edit: BodyEdit) {
+    let flags = matches!(edit, BodyEdit::SetFlag);
+    for invalid in [0, 1] {
+        let (mut app, [a, b]) = setup();
+        let world = app.world_mut();
+        let peer = spawn(world, (b, RigidBody::Dynamic, shape()));
+        let body = spawn(world, (a, RigidBody::Dynamic));
+        let children = [0, 1].map(|_| spawn(world, (OwnedBy(body), ColliderOf { body }, shape())));
+        assert_eq!(
+            world
+                .get::<RigidBodyColliders>(body)
+                .unwrap()
+                .iter()
+                .collect::<Vec<_>>(),
+            children
+        );
+        if flags {
+            // The subsequent replacement is the first Discard and must set the bit.
+            world.entity_mut(body).insert(RigidBodyDisabled);
+        }
+        let keys = children.map(|e| key(world, e));
+        for child in children {
+            assert_eq!(
+                check(world, a, child, Kind::Dynamic, Some(body)).flags,
+                Flags::empty()
+            );
+        }
+        world.entity_mut(children[invalid]).remove::<OwnedBy>();
+        let update = |w: &mut World| {
+            if flags {
+                w.commands().entity(body).insert(RigidBodyDisabled);
+            } else {
+                w.commands().entity(body).insert(RigidBody::Kinematic);
+            }
+            body
+        };
+        refused(world, update);
+        assert_eq!(children.map(|e| key(world, e)), keys);
+        world.entity_mut(children[invalid]).insert(OwnedBy(body));
+        if matches!(edit, BodyEdit::MigrateAfterRefresh) {
+            // ECS kept the new body type. Refreshing just the first collider
+            // must not let a retry skip its still-dynamic sibling.
+            world.entity_mut(children[0]).insert(shape());
+            check(world, a, children[0], Kind::Kinematic, Some(body));
+            check(world, a, children[1], Kind::Dynamic, Some(body));
+        }
+        let before = snapshot(world);
+        let refusals = world.resource::<Sites>().refusals.len();
+        update(world);
+        world.flush();
+        let sites = world.resource::<Sites>();
+        assert_eq!(sites.refusals.len(), refusals);
+        assert_eq!(
+            sites.writes.len() - before.writes,
+            match edit {
+                BodyEdit::Migrate => 4,
+                BodyEdit::MigrateAfterRefresh => 2,
+                BodyEdit::SetFlag => 0,
+            }
+        );
+        assert_eq!(
+            sites.metadata_writes - before.metadata_writes,
+            if flags { 2 } else { 0 }
+        );
+        for child in children {
+            let kind = if flags {
+                Kind::Dynamic
+            } else {
+                Kind::Kinematic
+            };
+            assert_eq!(
+                check(world, a, child, kind, Some(body)).flags,
+                if flags {
+                    Flags::BODY_DISABLED
+                } else {
+                    Flags::empty()
+                }
+            );
+        }
+        assert_eq!(
+            check(world, b, peer, Kind::Dynamic, Some(peer)).flags,
+            Flags::empty()
+        );
     }
 }

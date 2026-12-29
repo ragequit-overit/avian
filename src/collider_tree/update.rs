@@ -17,6 +17,7 @@ use crate::{
 use bevy::{
     ecs::{
         change_detection::Tick,
+        component::ComponentIdFor,
         entity_disabling::Disabled,
         query::QueryFilter,
         system::{StaticSystemParam, SystemChangeTick, SystemParam, SystemParamItem},
@@ -78,6 +79,10 @@ trait Storage: 'static {
     type Trees: SystemParam + 'static;
     type Moves: SystemParam + 'static;
 
+    // A refused body edit can be retried after an individual collider
+    // has already been republished against the new ECS body type.
+    const MAY_RETRY_BODY_EDIT: bool = false;
+
     // A withdrawal (no replacement) can outlive the collider's owner data.
     fn select<'a>(
         trees: &'a mut SystemParamItem<Self::Trees>,
@@ -104,6 +109,18 @@ trait Storage: 'static {
         ) {
             writer.publish(key, kind, Aabb::from(aabb.get()), proxy);
         }
+    }
+
+    // A selector that can refuse individual bindings must check the whole
+    // body before the first mutation. Ordinary storage needs no second pass.
+    #[inline]
+    fn validate_body(
+        _: &mut SystemParamItem<Self::Trees>,
+        _: Entity,
+        _: &RigidBodyColliders,
+        _: impl Fn(Entity) -> Option<ColliderTreeProxyKey>,
+    ) -> bool {
+        true
     }
 
     // Metadata edits need no access to movement records.
@@ -274,14 +291,13 @@ impl<C: AnyCollider> ColliderTreeUpdatePlugin<C> {
 
         // Case 1
         app.add_observer(
-            add_to_tree_on::<S, Insert<(C, ColliderOf)>, (With<C>, Without<ColliderDisabled>)>,
+            |event: On<Insert<(C, ColliderOf)>>,
+             mut insertion: TreeInsertion<S, (With<C>, Without<ColliderDisabled>)>| {
+                insertion.add(event.entity);
+            },
         );
 
         // Case 2
-        // Note: We also include disabled entities here for the edge case where
-        //       we despawn a disabled collider, which causes Case 4 to trigger first.
-        //       Ideally Case 4 would not trigger for despawned entities.
-        // TODO: Clean up the edge case described above.
         app.add_observer(remove_from_tree_on::<S, Remove<C>, Allow<Disabled>>);
 
         // Case 3
@@ -340,22 +356,30 @@ impl<C: AnyCollider> ColliderTreeUpdatePlugin<C> {
             },
         );
 
-        // Cases 4
-        // Note: We use `Discard` here to run before Case 2.
+        // Case 4. Remove sees the old components. Check the destination
+        // archetype once for the whole bundle, including removal of both
+        // markers, removal of the collider itself, and despawn.
         app.add_observer(
-            add_to_tree_on::<
-                S,
-                Discard<Disabled>,
-                (With<C>, Without<ColliderDisabled>, Allow<Disabled>),
-            >,
+            |event: On<Remove<(Disabled, ColliderDisabled)>>,
+             collider: ComponentIdFor<C>,
+             disabled: ComponentIdFor<Disabled>,
+             collider_disabled: ComponentIdFor<ColliderDisabled>,
+             mut insertion: TreeInsertion<S, Allow<Disabled>>| {
+                if let Some(next) = event.trigger().new_archetype
+                    && next.contains(*collider)
+                    && !next.contains(*disabled)
+                    && !next.contains(*collider_disabled)
+                {
+                    insertion.add(event.entity);
+                }
+            },
         );
-        app.add_observer(add_to_tree_on::<S, Discard<ColliderDisabled>, With<C>>);
 
-        // Case 5
+        // Case 5. Either marker withdraws the proxy. A second marker
+        // finds the placeholder and has nothing left to withdraw.
         app.add_observer(
-            remove_from_tree_on::<S, Add<Disabled>, (Without<ColliderDisabled>, Allow<Disabled>)>,
+            remove_from_tree_on::<S, Add<(Disabled, ColliderDisabled)>, Allow<Disabled>>,
         );
-        app.add_observer(remove_from_tree_on::<S, Add<ColliderDisabled>, ()>);
 
         // Case 6
         app.add_observer(
@@ -380,6 +404,12 @@ impl<C: AnyCollider> ColliderTreeUpdatePlugin<C> {
                     return;
                 };
 
+                if !S::validate_body(&mut trees, entity, body_colliders, |e| {
+                    collider_query.get(e).ok().map(|data| *data.1)
+                }) {
+                    return;
+                }
+
                 for collider_entity in body_colliders.iter() {
                     let Ok((
                         enlarged_aabb,
@@ -396,6 +426,9 @@ impl<C: AnyCollider> ColliderTreeUpdatePlugin<C> {
                     let new_tree_type = ColliderTreeType::from_body(Some(*new_rb));
 
                     if new_tree_type == proxy_key.tree_type() {
+                        if S::MAY_RETRY_BODY_EDIT {
+                            continue;
+                        }
                         break;
                     }
                     if *proxy_key == ColliderTreeProxyKey::PLACEHOLDER {
@@ -519,6 +552,12 @@ impl<C: AnyCollider> ColliderTreeUpdatePlugin<C> {
                     return;
                 };
 
+                if !S::validate_body(&mut trees, entity, body_colliders, |e| {
+                    collider_query.get(e).ok().copied()
+                }) {
+                    return;
+                }
+
                 for collider_entity in body_colliders.iter() {
                     let Ok(proxy_key) = collider_query.get_mut(collider_entity) else {
                         continue;
@@ -536,76 +575,79 @@ impl<C: AnyCollider> ColliderTreeUpdatePlugin<C> {
     }
 }
 
-/// Adds a collider to the appropriate collider tree when the event `E` is triggered.
-fn add_to_tree_on<S: Storage, E: EventPattern<Event: EntityEvent>, F: QueryFilter>(
-    trigger: On<E>,
-    body_query: Query<(&RigidBody, Has<RigidBodyDisabled>), Allow<Disabled>>,
-    mut collider_query: Query<
+#[derive(SystemParam)]
+struct TreeInsertion<'w, 's, S: Storage, F: QueryFilter + 'static> {
+    body_query: Query<'w, 's, (&'static RigidBody, Has<RigidBodyDisabled>), Allow<Disabled>>,
+    collider_query: Query<
+        'w,
+        's,
         (
-            Option<&ColliderOf>,
-            &EnlargedAabb,
-            &mut ColliderTreeProxyKey,
-            Option<&CollisionLayers>,
+            Option<&'static ColliderOf>,
+            &'static EnlargedAabb,
+            &'static mut ColliderTreeProxyKey,
+            Option<&'static CollisionLayers>,
             Has<Sensor>,
             Has<CollisionEventsEnabled>,
-            Option<&ActiveCollisionHooks>,
+            Option<&'static ActiveCollisionHooks>,
             Has<RigidBody>,
         ),
         F,
     >,
-    mut trees: StaticSystemParam<S::Trees>,
-    mut moved_proxies: StaticSystemParam<S::Moves>,
-) {
-    let entity = trigger.event_target();
+    trees: StaticSystemParam<'w, 's, <S as Storage>::Trees>,
+    moved_proxies: StaticSystemParam<'w, 's, <S as Storage>::Moves>,
+}
 
-    let Ok((
-        collider_of,
-        enlarged_aabb,
-        proxy_key,
-        layers,
-        is_sensor,
-        has_contact_events,
-        active_hooks,
-        is_body,
-    )) = collider_query.get_mut(entity)
-    else {
-        return;
-    };
-
-    // If the collider is on the same entity as a rigid body but does not have `ColliderOf` yet,
-    // it is about to be inserted by the `ColliderHierarchyPlugin`. Adding it to the standalone tree
-    // here would just be undone, so we wait for the `ColliderOf` insertion instead.
-    if is_body && collider_of.is_none() && *proxy_key == ColliderTreeProxyKey::PLACEHOLDER {
-        return;
-    }
-
-    let (tree_type, is_body_disabled) =
-        if let Some(Ok((rb, disabled))) = collider_of.map(|c| body_query.get(c.body)) {
-            (ColliderTreeType::from_body(Some(*rb)), disabled)
-        } else {
-            (ColliderTreeType::Standalone, false)
+impl<S: Storage, F: QueryFilter + 'static> TreeInsertion<'_, '_, S, F> {
+    fn add(&mut self, entity: Entity) {
+        let Ok((
+            collider_of,
+            enlarged_aabb,
+            proxy_key,
+            layers,
+            is_sensor,
+            has_contact_events,
+            active_hooks,
+            is_body,
+        )) = self.collider_query.get_mut(entity)
+        else {
+            return;
         };
 
-    let proxy = ColliderTreeProxy {
-        collider: entity,
-        body: collider_of.map(|c| c.body),
-        layers: layers.copied().unwrap_or_default(),
-        flags: ColliderTreeProxyFlags::new(
-            is_sensor,
-            is_body_disabled,
-            has_contact_events,
-            active_hooks.copied().unwrap_or_default(),
-        ),
-    };
+        // If the collider is on the same entity as a rigid body but does not have `ColliderOf` yet,
+        // it is about to be inserted by the `ColliderHierarchyPlugin`. Adding it to the standalone tree
+        // here would just be undone, so we wait for the `ColliderOf` insertion instead.
+        if is_body && collider_of.is_none() && *proxy_key == ColliderTreeProxyKey::PLACEHOLDER {
+            return;
+        }
 
-    S::publish(
-        &mut trees,
-        &mut moved_proxies,
-        proxy_key,
-        tree_type,
-        enlarged_aabb,
-        proxy,
-    );
+        let (tree_type, is_body_disabled) =
+            if let Some(Ok((rb, disabled))) = collider_of.map(|c| self.body_query.get(c.body)) {
+                (ColliderTreeType::from_body(Some(*rb)), disabled)
+            } else {
+                (ColliderTreeType::Standalone, false)
+            };
+
+        let proxy = ColliderTreeProxy {
+            collider: entity,
+            body: collider_of.map(|c| c.body),
+            layers: layers.copied().unwrap_or_default(),
+            flags: ColliderTreeProxyFlags::new(
+                is_sensor,
+                is_body_disabled,
+                has_contact_events,
+                active_hooks.copied().unwrap_or_default(),
+            ),
+        };
+
+        S::publish(
+            &mut self.trees,
+            &mut self.moved_proxies,
+            proxy_key,
+            tree_type,
+            enlarged_aabb,
+            proxy,
+        );
+    }
 }
 
 /// Removes a collider from its collider tree when the event `E` is triggered.
