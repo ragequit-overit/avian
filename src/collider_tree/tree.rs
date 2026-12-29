@@ -50,6 +50,11 @@ pub struct MovedProxyList {
 const PROXY_NOT_PRESENT: u32 = u32::MAX;
 
 impl MovedProxyList {
+    #[cfg(all(test, feature = "default-collider"))]
+    pub(super) fn retained_bytes(&self) -> usize {
+        self.proxies.capacity() * size_of::<ProxyId>() + self.indices.capacity() * size_of::<u32>()
+    }
+
     /// Adds a proxy to the list if it is not already present.
     ///
     /// Returns `true` if the proxy was added.

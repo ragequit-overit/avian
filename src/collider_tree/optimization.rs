@@ -23,6 +23,11 @@ impl Plugin for ColliderTreeOptimizationPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<ColliderTreeOptimization>();
 
+        #[cfg(all(test, feature = "default-collider"))]
+        if super::update::site_admission::maintenance::register(app) {
+            return;
+        }
+
         #[cfg(all(not(target_arch = "wasm32"), not(target_os = "unknown")))]
         app.init_resource::<OptimizationTasks>();
 
@@ -295,7 +300,10 @@ fn optimize_trees(
     diagnostics.optimize += start.elapsed();
 }
 
-fn optimize_tree_in_place(tree: &mut ColliderTree, optimization_strategy: TreeOptimizationMode) {
+pub(super) fn optimize_tree_in_place(
+    tree: &mut ColliderTree,
+    optimization_strategy: TreeOptimizationMode,
+) {
     match optimization_strategy {
         TreeOptimizationMode::Reinsert => {
             let moved_leaves = tree

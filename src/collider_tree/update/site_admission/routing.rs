@@ -10,6 +10,13 @@ pub(crate) struct ClosedStep;
 struct Authority<'w, 's> {
     bindings: Bindings<'w, 's>,
     enabled: Query<'w, 's, Entity>,
+    participants: Query<
+        'w,
+        's,
+        (Entity, Option<&'static ColliderOf>),
+        (With<Collider>, Without<ColliderDisabled>),
+    >,
+    attached: Query<'w, 's, (Entity, &'static RigidBodyColliders), With<RigidBody>>,
     has_collider: Query<'w, 's, (), With<Collider>>,
     bodies: Query<'w, 's, (&'static RigidBody, Has<RigidBodyDisabled>)>,
     colliders: Query<
@@ -27,6 +34,29 @@ struct Authority<'w, 's> {
 }
 
 impl Authority<'_, '_> {
+    // Automatic CCD can move an unpaired body. Check enabled participants
+    // too, even if publication failed before obtaining a native key.
+    fn complete(&self, sites: &Sites) -> bool {
+        self.participants.iter().all(|(e, attachment)| {
+            sites.live.get(&e).is_some_and(|a| {
+                sites.spaces.iter().any(|s| s.id == Some(a.site))
+                    && attachment.is_none_or(|c| {
+                        c.body == a.owner
+                            && self
+                                .attached
+                                .get(c.body)
+                                .is_ok_and(|(_, list)| list.contains(&e))
+                    })
+            })
+        }) && self.attached.iter().all(|(owner, list)| {
+            list.iter().all(|e| {
+                self.participants
+                    .get(e)
+                    .map_or(true, |(_, c)| c.is_some_and(|c| c.body == owner))
+            })
+        })
+    }
+
     fn valid(&self, sites: &Sites, space: &Space) -> bool {
         let Some(site) = space.id else { return false };
         // The live admissions and native slots must agree in both
@@ -153,12 +183,18 @@ impl Batch<'_> {
         ))
     }
 
-    pub(crate) fn finish(&mut self) {
+    pub(crate) fn finish(&mut self, kinds: &[Kind]) {
         // Reopen spatial reads only after native refit. Spaces skipped
         // locally still have their own retry flag.
         self.sites.awaiting_refit = false;
         for (s, ready) in self.sites.spaces.iter_mut().zip(self.ready) {
             if ready {
+                // Count actual refits, including moves of already pending IDs.
+                for &kind in kinds {
+                    if s.scratch.bit_vec_for_type(kind).global.count_ones() != 0 {
+                        s.inputs[kind as usize].invalidate();
+                    }
+                }
                 s.retry = false;
             }
         }
@@ -169,11 +205,55 @@ impl Batch<'_> {
 pub(crate) struct Reads<'w, 's> {
     sites: Res<'w, Sites>,
     authority: Authority<'w, 's>,
+    maintenance: Option<Res<'w, maintenance::Jobs>>,
 }
 
 impl Reads<'_, '_> {
     fn ready(&self, space: &Space) -> bool {
         !space.retry && self.authority.valid(&self.sites, space)
+    }
+
+    fn complete(&self) -> bool {
+        self.authority.complete(&self.sites)
+            && self
+                .sites
+                .spaces
+                .iter()
+                .all(|s| self.ready(s) && maintenance::supported(&s.trees))
+    }
+
+    pub(crate) fn sweep(&self, body: Entity, list: &RigidBodyColliders) -> Option<&ColliderTrees> {
+        // A colliderless body (including all-disabled children) has no sweep.
+        let collider = list
+            .iter()
+            .find(|&e| self.authority.participants.contains(e))?;
+        let a = self.sites.live.get(&collider).expect("unadmitted sweep");
+        assert_eq!(a.owner, body);
+        let space = self
+            .sites
+            .spaces
+            .iter()
+            .find(|s| s.id == Some(a.site))
+            .unwrap();
+        Some(&space.trees)
+    }
+
+    // Cross-check the actual tree reference against the body's current
+    // binding, independently of the collider used to select it. This also
+    // observes empty traversals where there will be no proxy callback.
+    pub(crate) fn check_entry(&self, body: Entity, tree: &ColliderTree) {
+        let (Some(site), None, _, true) = self.authority.bindings.get(body).unwrap() else {
+            panic!("missing sweep owner");
+        };
+        assert!(
+            self.sites.spaces.iter().any(
+                |s| s.id == Some(*site) && s.trees.iter_trees().any(|t| core::ptr::eq(t, tree))
+            )
+        );
+    }
+
+    pub(crate) fn check_sweeps(&self) {
+        assert!(self.maintenance.is_some() && !self.sites.awaiting_refit && self.complete());
     }
 
     pub(crate) fn collect(&self, mut f: impl FnMut(&ColliderTrees, &MovedProxies)) {
@@ -195,7 +275,17 @@ pub(super) fn close_spatial_reads(mut sites: ResMut<Sites>) {
 // narrow phase. Refuse entry before advancing physics time if any retained
 // pair belongs to a space that cannot be serviced. Unpaired spaces may
 // still be withheld locally by the update and collection systems.
-pub(super) fn may_advance(reads: Reads, graph: Res<ContactGraph>) -> bool {
+pub(super) fn may_advance(
+    reads: Reads,
+    graph: Res<ContactGraph>,
+    settings: Option<Res<ColliderTreeOptimization>>,
+) -> bool {
+    if reads.maintenance.is_some() {
+        maintenance::check_settings(&settings.unwrap());
+        if !reads.complete() {
+            return false;
+        }
+    }
     let sites = &reads.sites;
     let mut paired = [false; 2];
     for pair in graph.active_pairs().iter().chain(graph.sleeping_pairs()) {
@@ -229,7 +319,9 @@ pub(crate) struct Selection<'w, 's> {
 impl Selection<'_, '_> {
     fn enter(&mut self, site: Site) -> bool {
         *self.selected = None;
-        if self.reads.sites.awaiting_refit {
+        if self.reads.sites.awaiting_refit
+            || (self.reads.maintenance.is_some() && !self.reads.complete())
+        {
             return false;
         }
         if self
@@ -309,3 +401,6 @@ impl MoveAndSlide<'_, '_> {
         Some(result)
     }
 }
+
+#[derive(Resource, Default)]
+pub(crate) struct Sweeps(pub Vec<(Entity, [usize; 4], Option<(Entity, Entity)>, f32)>);

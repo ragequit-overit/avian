@@ -1,4 +1,5 @@
 //! Private observer composition, also used by the closed scheduled tests.
+pub(in crate::collider_tree) mod maintenance;
 pub(crate) mod routing;
 use super::*;
 use ColliderTreeProxyFlags as Flags;
@@ -23,6 +24,7 @@ struct Space {
     moves: MovedProxies,
     scratch: EnlargedProxies,
     retry: bool,
+    inputs: [maintenance::Input; 4],
     visits: core::sync::atomic::AtomicUsize,
 }
 
@@ -159,12 +161,19 @@ impl Sites {
         let space = &mut self.spaces[i];
         let live = &mut self.live;
         let writes = &mut self.writes;
+        let inputs = &mut space.inputs;
         Some(Writer {
             trees: &mut space.trees,
             moves: &mut space.moves,
             record: move |key, trees: &ColliderTrees, moves: &MovedProxies| {
                 let old = admission.key;
                 admission.key = key;
+                let changed = if key == Key::PLACEHOLDER { old } else { key };
+                let input = &mut inputs[changed.tree_type() as usize];
+                input.invalidate();
+                if key == Key::PLACEHOLDER {
+                    input.dirty.remove(old.id());
+                }
                 if key == Key::PLACEHOLDER {
                     assert!(trees.get_proxy(old).is_none());
                     assert!(!moves.contains(old));
@@ -296,6 +305,7 @@ impl Storage for Sites {
         }
         let (i, _) = sites.validate(collider, resolve(bindings, collider, key, membership))?;
         sites.metadata_writes += 1;
+        sites.spaces[i].inputs[key.tree_type() as usize].invalidate();
         sites.spaces[i].trees.get_proxy_mut(key)
     }
 }

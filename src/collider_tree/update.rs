@@ -1023,7 +1023,7 @@ impl<'a> UpdateBatch<'a> {
         });
         #[cfg(all(test, feature = "default-collider"))]
         if let Self::Sites(batch) = self {
-            batch.finish();
+            batch.finish(kinds);
         }
     }
 }
