@@ -22,6 +22,8 @@ pub enum SiteError {
     Occupied,
     /// Missing, contradictory or changed membership.
     Binding(Entity),
+    /// An enabled collider or rigid body lacks Position or Rotation.
+    MissingPose(Entity),
     /// A native relationship is incomplete.
     Attachment,
     /// A native tree reached its slot limit.
@@ -179,6 +181,11 @@ impl Site {
     /// Restore the original binding and retry the refused native edit. For
     /// an unadmitted collider insert ColliderDisabled, flush, then remove it.
     /// Only the next successful refit reopens reads.
+    ///
+    /// For [SiteError::MissingPose], restore the missing Position or Rotation
+    /// on the reported entity and flush before Prepare. Structural pose
+    /// removal and insertion invalidate publication immediately. As with
+    /// in-place edits, wait for the next successful refit before reading.
     ///
     /// For stale proxy metadata, reinsert the current Collider on **each**
     /// affected enabled collider and flush before Prepare. In particular,
@@ -357,7 +364,7 @@ where
 type Changes = (
     Site,
     OwnedBy,
-    Collider,
+    (Collider, Position, Rotation),
     ColliderOf,
     RigidBodyColliders,
     RigidBody,

@@ -28,6 +28,10 @@ pub(super) struct Lookups {
 #[derive(Resource)]
 pub(crate) struct ClosedStep;
 
+// Presence checks must not filter malformed entities out of preflight.
+// Has reads archetype membership without accessing either pose value.
+type PosePresence = (Has<Position>, Has<Rotation>);
+
 #[derive(SystemParam)]
 struct Authority<'w, 's> {
     #[cfg(test)]
@@ -37,11 +41,11 @@ struct Authority<'w, 's> {
     participants: Query<
         'w,
         's,
-        (Entity, Option<&'static ColliderOf>),
+        (Entity, Option<&'static ColliderOf>, PosePresence),
         (With<Collider>, Without<ColliderDisabled>),
     >,
     attached: Query<'w, 's, (Entity, &'static RigidBodyColliders), With<RigidBody>>,
-    body_entities: Query<'w, 's, Entity, With<RigidBody>>,
+    body_entities: Query<'w, 's, (Entity, Has<RigidBodyDisabled>, PosePresence), With<RigidBody>>,
     bodies: Query<'w, 's, (&'static RigidBody, Has<RigidBodyDisabled>)>,
     colliders: Query<
         'w,
@@ -72,7 +76,10 @@ impl Authority<'_, '_> {
     // Automatic CCD can move an unpaired body. Check enabled participants
     // too, even if publication failed before obtaining a native key.
     fn links(&self, sites: &Sites) -> Result<(), SiteError> {
-        for body in &self.body_entities {
+        for (body, disabled, (position, rotation)) in &self.body_entities {
+            if !disabled && !(position && rotation) {
+                return Err(SiteError::MissingPose(body));
+            }
             let Ok((Some(site), None, _, _, Some(retained))) = self.bindings.get(body) else {
                 return Err(SiteError::Binding(body));
             };
@@ -83,10 +90,13 @@ impl Authority<'_, '_> {
         // The native relationship list is unique. Check forward edges,
         // reverse edges and their counts in linear time, even for compounds.
         let mut forward = 0;
-        for (e, attachment) in &self.participants {
+        for (e, attachment, (position, rotation)) in &self.participants {
             #[cfg(test)]
             if let Some(checks) = &self.checks {
                 checks.participants.fetch_add(1, Ordering::Relaxed);
+            }
+            if !(position && rotation) {
+                return Err(SiteError::MissingPose(e));
             }
             let Some(a) = sites.live.get(&e) else {
                 return Err(match sites.error {
@@ -111,7 +121,7 @@ impl Authority<'_, '_> {
         let mut reverse = 0;
         for (owner, list) in &self.attached {
             for e in list.iter() {
-                if let Ok((_, attachment)) = self.participants.get(e) {
+                if let Ok((_, attachment, _)) = self.participants.get(e) {
                     if !attachment.is_some_and(|c| c.body == owner) {
                         return Err(SiteError::Binding(e));
                     }

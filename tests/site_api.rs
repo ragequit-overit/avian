@@ -136,6 +136,10 @@ struct Frame {
 }
 
 fn frame(w: &World, body: Entity, walls: &[Entity], before: f32) -> Frame {
+    shape_frame(w, body, body, walls, before)
+}
+
+fn shape_frame(w: &World, body: Entity, shape: Entity, walls: &[Entity], before: f32) -> Frame {
     assert_eq!(w.get::<ComputedMass>(body).unwrap().value(), 1.);
     let velocity = w.get::<LinearVelocity>(body).unwrap().0;
     let mut frame = Frame {
@@ -146,9 +150,10 @@ fn frame(w: &World, body: Entity, walls: &[Entity], before: f32) -> Frame {
         absolute: 0.,
         edges: vec![],
     };
-    for p in w.resource::<ContactGraph>().contact_pairs_with(body) {
-        assert_eq!((p.body1, p.body2), (Some(p.collider1), Some(p.collider2)));
-        let first = p.collider1 == body;
+    for p in w.resource::<ContactGraph>().contact_pairs_with(shape) {
+        let owner = |e| Some(if e == shape { body } else { e });
+        assert_eq!((p.body1, p.body2), (owner(p.collider1), owner(p.collider2)));
+        let first = p.collider1 == shape;
         let other = if first { p.collider2 } else { p.collider1 };
         frame.edges.push((
             walls.iter().position(|&e| e == other).unwrap(),
@@ -927,4 +932,186 @@ fn retained_body_binding() {
     w.entity_mut(disabled).remove::<RigidBody>();
     w.flush();
     a.close(w).unwrap();
+}
+
+#[derive(Clone, Copy, Debug)]
+enum PoseLoss {
+    Wall,
+    Body,
+    Child,
+}
+
+fn refused_read(w: &mut World, site: Site, reason: SiteError) {
+    w.run_system_once(move |mut q: SpatialQuery| {
+        assert_eq!(
+            q.at_site::<()>(site, |_| panic!("refused read ran")),
+            Err(reason)
+        );
+    })
+    .unwrap();
+}
+
+fn pose_loss<P: Component + Copy>(loss: PoseLoss) {
+    let mut app = start(true);
+    let w = app.world_mut();
+    let a = open(w);
+    let b = open(w);
+    let target = wall(w, Some(a), 0.5, 2.);
+    let peer = wall(w, Some(b), 0., 2.);
+    let caster = eye(w, Some(a));
+    let (body, shape) = if matches!(loss, PoseLoss::Wall) {
+        let e = mover(w, Some(a), true);
+        (e, e)
+    } else {
+        let body = spawn(
+            w,
+            Some(a),
+            (
+                RigidBody::Dynamic,
+                Position(-RVector::X + RVector::Y * 0.75),
+                Mass(1.),
+                NoAutoMass,
+                SleepingDisabled,
+                Friction::ZERO,
+                Restitution::ZERO,
+            ),
+        );
+        let child = spawn(
+            w,
+            None,
+            (
+                OwnedBy(body),
+                ChildOf(body),
+                ball(),
+                CollisionLayers::from_bits(1, 2),
+                Friction::ZERO,
+                Restitution::ZERO,
+            ),
+        );
+        assert!(w.get::<Collider>(body).is_none());
+        assert_eq!(w.get::<ColliderOf>(child).unwrap().body, body);
+        (body, child)
+    };
+    w.get_mut::<LinearVelocity>(body).unwrap().0 = Vector::ZERO;
+    app.update();
+    let w = app.world_mut();
+    assert_eq!(w.get::<Key>(target), w.get::<Key>(peer));
+    assert_eq!(read(w, a), Ok(Some(target)));
+    assert_eq!(read(w, b), Ok(Some(peer)));
+    hits(w, caster, Some(target));
+    assert_eq!(w.get::<SiteCastStatus>(caster).unwrap().result(), Ok(a));
+    assert!(
+        w.resource::<ContactGraph>()
+            .contact_pairs_with(shape)
+            .next()
+            .is_none()
+    );
+    let time = w.resource::<Time<Physics>>().elapsed();
+    let entity = match loss {
+        PoseLoss::Wall => target,
+        PoseLoss::Body => body,
+        PoseLoss::Child => shape,
+    };
+    let saved = *w.get::<P>(entity).unwrap();
+    w.entity_mut(entity).remove::<P>();
+    w.flush();
+    // Observe the structural edit before touching the mover.
+    refused_read(w, a, SiteError::Unavailable);
+    assert_eq!(read(w, b), Ok(Some(peer)));
+    w.get_mut::<LinearVelocity>(body).unwrap().0 = Vector::X * 128.;
+    app.update();
+    let w = app.world_mut();
+    assert!(w.get::<P>(entity).is_none());
+    let reason = SiteError::MissingPose(entity);
+    assert_eq!(Site::error(w), Some(reason));
+    assert_eq!(w.resource::<Time<Physics>>().elapsed(), time);
+    // When the body lost Position its only child still has a world pose.
+    let pos = w
+        .get::<Position>(body)
+        .or_else(|| w.get::<Position>(shape))
+        .unwrap();
+    assert_eq!(pos.0, -RVector::X + RVector::Y * 0.75);
+    assert_eq!(w.get::<LinearVelocity>(body).unwrap().0, Vector::X * 128.);
+    hits(w, caster, None);
+    assert_eq!(
+        w.get::<SiteCastStatus>(caster).unwrap().result(),
+        Err(reason)
+    );
+    refused_read(w, a, reason);
+    refused_read(w, b, reason);
+    w.entity_mut(entity).insert(saved);
+    w.flush();
+    refused_read(w, a, reason);
+    app.update();
+    let w = app.world_mut();
+    assert_eq!(Site::error(w), None);
+    assert_eq!(
+        w.resource::<Time<Physics>>().elapsed() - time,
+        Duration::from_secs_f32(1. / 64.)
+    );
+    assert_eq!(read(w, a), Ok(Some(target)));
+    assert_eq!(read(w, b), Ok(Some(peer)));
+    hits(w, caster, Some(target));
+    assert_eq!(w.get::<SiteCastStatus>(caster).unwrap().result(), Ok(a));
+    let [_, control] = trace(false, &[1], true, true);
+    let sample = |w: &World| shape_frame(w, body, shape, &[Entity::PLACEHOLDER, target], 128.);
+    assert_eq!(sample(w), control[0]);
+    app.update();
+    assert_eq!(sample(app.world()), control[1]);
+}
+
+#[test]
+fn pose_loss_wall_position() {
+    pose_loss::<Position>(PoseLoss::Wall);
+}
+#[test]
+fn pose_loss_wall_rotation() {
+    pose_loss::<Rotation>(PoseLoss::Wall);
+}
+#[test]
+fn pose_loss_body_position() {
+    pose_loss::<Position>(PoseLoss::Body);
+}
+#[test]
+fn pose_loss_body_rotation() {
+    pose_loss::<Rotation>(PoseLoss::Body);
+}
+#[test]
+fn pose_loss_child_position() {
+    pose_loss::<Position>(PoseLoss::Child);
+}
+#[test]
+fn pose_loss_child_rotation() {
+    pose_loss::<Rotation>(PoseLoss::Child);
+}
+
+#[test]
+fn pose_loss_standalone_and_disabled() {
+    let mut app = start(true);
+    let w = app.world_mut();
+    let site = open(w);
+    let standalone = spawn(w, Some(site), (Position(RVector::X * 2.), ball(), Sensor));
+    let withdrawn = spawn(w, Some(site), (ball(), ColliderDisabled));
+    let inactive = spawn(w, Some(site), (RigidBody::Static, Disabled));
+    let paused = spawn(w, Some(site), (RigidBody::Static, RigidBodyDisabled));
+    w.entity_mut(withdrawn).remove::<Position>();
+    w.entity_mut(inactive).remove::<Rotation>();
+    w.entity_mut(paused).remove::<Position>();
+    w.flush();
+    app.update();
+    let w = app.world_mut();
+    assert_eq!(Site::error(w), None);
+    assert_eq!(read(w, site), Ok(Some(standalone)));
+    let saved = *w.get::<Rotation>(standalone).unwrap();
+    w.entity_mut(standalone).remove::<Rotation>();
+    w.flush();
+    assert_eq!(read(w, site), Err(SiteError::Unavailable));
+    app.update();
+    let w = app.world_mut();
+    assert_eq!(Site::error(w), Some(SiteError::MissingPose(standalone)));
+    w.entity_mut(standalone).insert(saved);
+    w.flush();
+    assert!(read(w, site).is_err());
+    app.update();
+    assert_eq!(read(app.world_mut(), site), Ok(Some(standalone)));
 }
