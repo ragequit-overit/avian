@@ -563,6 +563,8 @@ struct CcdBodyQuery {
 struct CcdResult {
     /// The [`SolverBodyIndex`] of the fast body that was swept.
     index: SolverBodyIndex,
+    #[cfg(test)]
+    entries: [usize; 4],
     /// The time of impact fraction in `[0, 1]`,
     fraction: f32,
     /// Details of the earliest impact, if one was found.
@@ -600,6 +602,8 @@ fn solve_continuous(
     ccd_query: Query<CcdBodyQuery>,
     mut bodies: ResMut<SolverBodies>,
     trees: Res<ColliderTrees>,
+    #[cfg(test)] routed: Option<crate::collider_tree::routing::Reads>,
+    #[cfg(test)] mut trace: Option<ResMut<crate::collider_tree::routing::Sweeps>>,
     mut contact_graph: ResMut<ContactGraph>,
     time: Res<Time>,
     length_unit: Res<PhysicsLengthUnit>,
@@ -623,7 +627,7 @@ fn solve_continuous(
     // - We additionally support opt-in Bepu-style speculative collision with a configurable margin.
     // - We run swept CCD before applying solver body deltas. This avoids having to store
     //   previous transforms.
-    // - We create contact edges immediately at the time of impact, and request an additional
+    // - For existing contact edges at the time of impact, we request an additional
     //   speculative distance for the narrow phase if needed to ensure the contact is handled.
     //   This fixed some pathological cases with CCD against moving objects.
     // - Miscellaneous differences in structure, naming, and configuration.
@@ -631,6 +635,11 @@ fn solve_continuous(
     // Per-thread time-of-impact fractions (in `[0, 1]`) for each fast body. A fraction of `1.0`
     // means the body is fast but no impact was found.
     let thread_local_results: ThreadLocal<RefCell<Vec<CcdResult>>> = ThreadLocal::new();
+
+    #[cfg(test)]
+    if let Some(route) = &routed {
+        route.check_sweeps();
+    }
 
     // First, detect fast bodies and compute their time of impact,
     // collecting the results into `thread_local_results`.
@@ -691,17 +700,17 @@ fn solve_continuous(
             return;
         }
 
-        // Records a fast body's time-of-impact fraction and earliest impact on the current thread.
-        let record = |fraction, impact| {
-            thread_local_results
-                .get_or(|| RefCell::new(Vec::new()))
-                .borrow_mut()
-                .push(CcdResult {
-                    index: *fast.index,
-                    fraction,
-                    impact,
-                });
+        #[cfg(test)]
+        let trees = if let Some(route) = &routed {
+            let Some(local) = route.sweep(fast.entity, fast.colliders) else {
+                return;
+            };
+            local
+        } else {
+            &*trees
         };
+        #[cfg(test)]
+        let mut entries = [0; 4];
 
         let mode1 = ccd.mode;
         let body_com_world = fast.position.0 + (fast.rotation * fast.com.0).real();
@@ -775,6 +784,17 @@ fn solve_continuous(
 
             // Sweep the collider against the relevant trees.
             for tree in trees_to_query.into_iter().flatten() {
+                #[cfg(test)]
+                {
+                    if let Some(route) = &routed {
+                        route.check_entry(fast.entity, tree);
+                    }
+                    let kind = trees
+                        .iter_trees()
+                        .position(|t| core::ptr::eq(t, tree))
+                        .unwrap();
+                    entries[kind] += 1;
+                }
                 tree.aabb_traverse(query_aabb, |proxy_id| {
                     let Some(proxy) = tree.get_proxy(proxy_id) else {
                         return true;
@@ -885,7 +905,16 @@ fn solve_continuous(
         }
 
         // Record the minimum time of impact as a fraction of the timestep.
-        record(min_toi * inv_dt, best_impact);
+        thread_local_results
+            .get_or(|| RefCell::new(Vec::new()))
+            .borrow_mut()
+            .push(CcdResult {
+                index: *fast.index,
+                #[cfg(test)]
+                entries,
+                fraction: min_toi * inv_dt,
+                impact: best_impact,
+            });
     });
 
     // Collect the per-thread results and sort them for determinism.
@@ -897,16 +926,26 @@ fn solve_continuous(
 
     // Mark fast bodies and apply any time-of-impact corrections.
     //
-    // Also ensure a contact pair exists for any impacts that were found,
-    // and request a speculative distance to help ensure the contact is detected
+    // Request a speculative distance on existing pairs to help detect contact
     // by the discrete solver next timestep.
     if !results.is_empty() {
         for CcdResult {
             index,
+            #[cfg(test)]
+            entries,
             fraction,
             impact,
         } in results
         {
+            #[cfg(test)]
+            if let Some(trace) = trace.as_mut() {
+                trace.0.push((
+                    bodies.get_entity(index).unwrap(),
+                    entries,
+                    impact.as_ref().map(|i| (i.collider1, i.collider2)),
+                    fraction,
+                ));
+            }
             if let Some(solver_body) = bodies.get_mut(index) {
                 // Note: This flag is only retained for debug rendering.
                 solver_body.flags.insert(SolverBodyFlags::IS_FAST);

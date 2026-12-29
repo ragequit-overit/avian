@@ -23,9 +23,17 @@ impl CollisionHooks for Hooks<'_, '_> {
 }
 
 fn step_app(routed: bool) -> (App, [Site; 2]) {
+    assembled(routed, false, |_| {})
+}
+
+fn assembled(routed: bool, sweeps: bool, configure: impl FnOnce(&mut App)) -> (App, [Site; 2]) {
     let mut app = App::new();
-    app.insert_resource(routing::ClosedStep)
-        .init_resource::<Refused>();
+    if !sweeps {
+        app.insert_resource(routing::ClosedStep);
+    } else {
+        app.init_resource::<routing::Sweeps>();
+    }
+    app.init_resource::<Refused>();
     let ids = if routed {
         app.init_resource::<Sites>()
             .add_systems(
@@ -46,13 +54,17 @@ fn step_app(routed: bool) -> (App, [Site; 2]) {
             generation: 0,
         }; 2]
     };
+    let physics = PhysicsPlugins::default()
+        .with_collision_hooks::<Hooks>()
+        .build();
     app.add_plugins((
         MinimalPlugins,
         TransformPlugin,
-        PhysicsPlugins::default()
-            .with_collision_hooks::<Hooks>()
-            .build()
-            .disable::<CcdPlugin>(),
+        if sweeps {
+            physics
+        } else {
+            physics.disable::<CcdPlugin>()
+        },
         bevy::asset::AssetPlugin::default(),
         #[cfg(feature = "collider-from-mesh")]
         bevy::mesh::MeshPlugin,
@@ -63,10 +75,28 @@ fn step_app(routed: bool) -> (App, [Site; 2]) {
     .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_secs_f32(
         1. / 64.,
     )))
-    .insert_resource(Time::<Fixed>::from_hz(64.))
-    .finish();
-    assert!(!app.is_plugin_added::<CcdPlugin>());
-    assert!(!app.is_plugin_added::<crate::collider_tree::ColliderTreeOptimizationPlugin>());
+    .insert_resource(Time::<Fixed>::from_hz(64.));
+    configure(&mut app);
+    app.finish();
+    assert_eq!(sweeps, app.is_plugin_added::<CcdPlugin>());
+    assert_eq!(
+        sweeps,
+        app.is_plugin_added::<crate::collider_tree::ColliderTreeOptimizationPlugin>()
+    );
+    if routed && sweeps {
+        assert!(app.world().contains_resource::<maintenance::Jobs>());
+        maintenance::check_settings(app.world().resource());
+        #[cfg(feature = "debug-plugin")]
+        assert!(
+            !app.is_plugin_added::<PhysicsDebugPlugin>(),
+            "unqualified debug BVH reader"
+        );
+        #[cfg(feature = "bevy_picking")]
+        assert!(
+            !app.is_plugin_added::<PhysicsPickingPlugin>(),
+            "unqualified physics picking"
+        );
+    }
     assert!(app.is_plugin_added::<BvhBroadPhasePlugin<Hooks>>());
     assert!(app.is_plugin_added::<NarrowPhasePlugin<Collider, Hooks>>());
     assert!(app.is_plugin_added::<SpatialQueryPlugin>());
@@ -285,11 +315,11 @@ fn check_caster(w: &World, e: Entity, target: Option<Entity>) {
 }
 
 fn queries(
+    (mut app, sites): (App, [Site; 2]),
     routed: bool,
     index: usize,
     local: bool,
 ) -> (Option<f32>, Option<f32>, RVector, Vector, Vector) {
-    let (mut app, sites) = step_app(routed);
     let site = sites[index];
     let target = local.then(|| wall(app.world_mut(), site, 2., 1.));
     if routed {
@@ -449,9 +479,9 @@ fn queries(
 #[test]
 fn site_routing_queries_and_slide() {
     for local in [true, false] {
-        let control = queries(false, 0, local);
+        let control = queries(step_app(false), false, 0, local);
         for index in [0, 1] {
-            assert_eq!(queries(true, index, local), control);
+            assert_eq!(queries(step_app(true), true, index, local), control);
         }
     }
 }
@@ -1483,6 +1513,7 @@ fn observe_momentum(app: &mut App, bodies: [Entity; 2]) {
             capture_velocity.in_set(SolverSystems::PreSubstep),
             capture_velocity
                 .after(SolverSystems::Restitution)
+                .before(SolverSystems::ContinuousCollision)
                 .before(SolverSystems::Finalize),
         ),
     )
@@ -1549,3 +1580,10 @@ fn momentum(w: &World, i: usize, before: f32, after: f32) -> Momentum {
         magnitude,
     }
 }
+
+#[cfg(all(
+    feature = "parallel",
+    not(target_arch = "wasm32"),
+    not(target_os = "unknown")
+))]
+mod combined;
