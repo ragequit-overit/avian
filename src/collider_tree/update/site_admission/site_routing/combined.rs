@@ -419,17 +419,27 @@ fn site_sweep_schedule() {
                 .position(|(_, s)| s.system_type() == ty)
                 .unwrap()
         };
-        let pre =
-            index(IntoSystem::into_system(update_moved_collider_aabbs::<Collider>).system_type());
+        let pre = index(if routed {
+            IntoSystem::into_system(update_site_aabbs::<Collider>).system_type()
+        } else {
+            IntoSystem::into_system(update_moved_collider_aabbs::<Collider>).system_type()
+        });
         let collect = one(BroadPhaseSystems::CollectCollisions.intern());
         let begin = one(ColliderTreeSystems::BeginOptimize.intern());
         let narrow = one(NarrowPhaseSystems::Update.intern());
         let bounce = one(SolverSystems::Restitution.intern());
         let ccd = one(SolverSystems::ContinuousCollision.intern());
         let end = one(ColliderTreeSystems::EndOptimize.intern());
-        let clear = index(IntoSystem::into_system(clear_moved_proxies).system_type());
-        let post =
-            index(IntoSystem::into_system(update_solver_body_aabbs::<Collider>).system_type());
+        let clear = index(if routed {
+            IntoSystem::into_system(clear_site_moves).system_type()
+        } else {
+            IntoSystem::into_system(clear_moved_proxies).system_type()
+        });
+        let post = index(if routed {
+            IntoSystem::into_system(update_site_solver_aabbs::<Collider>).system_type()
+        } else {
+            IntoSystem::into_system(update_solver_body_aabbs::<Collider>).system_type()
+        });
         let order = [pre, collect, begin, narrow, bounce, ccd, end, clear, post];
         eprintln!("routed {routed} order {order:?}");
         assert!(order.windows(2).all(|p| p[0] < p[1]));
@@ -443,6 +453,16 @@ fn site_sweep_schedule() {
             }
         }
         if !routed {
+            assert!(!w.contains_resource::<Sites>() && !w.contains_resource::<Jobs>());
+            let site_id = w.component_id::<Sites>().unwrap();
+            let global = w.component_id::<ColliderTrees>().unwrap();
+            for i in [pre, clear, post] {
+                let SystemAccess::Shared(access) = systems[i].1.access() else {
+                    panic!()
+                };
+                assert!(access.combined_access().has_write(global));
+                assert!(!access.combined_access().has_read(site_id));
+            }
             continue;
         }
         let sites = w.component_id::<Sites>().unwrap();
@@ -489,6 +509,7 @@ fn site_sweep_schedule() {
 
 fn held() -> (App, [Site; 2]) {
     let (mut app, sites) = combined(true);
+    app.world_mut().resource_mut::<Sites>().limit = Some(maintenance::SLOTS);
     app.world_mut().resource_mut::<Jobs>().hold = true;
     (app, sites)
 }
@@ -625,7 +646,8 @@ fn site_maintenance_retire_saturated() {
             w.despawn(e);
         }
         w.flush();
-        sites[0] = w.resource_mut::<Sites>().occupy(0, old.root);
+        old.close(w).unwrap();
+        sites[0] = Site::open(w, old.root).unwrap();
         assert_ne!(old, sites[0]);
         residents[0] = fill(w, sites[0], 100. * (cycle + 1) as Real);
         app.update();
@@ -694,7 +716,8 @@ fn watch_moves(app: &mut App) {
             trace.0 = sites.spaces.each_ref().map(pending);
         })
         .after(ColliderTreeSystems::EndOptimize)
-        .before(clear_moved_proxies),
+        .after(PhysicsStepSystems::Finalize)
+        .before(clear_site_moves),
     );
 }
 
@@ -856,6 +879,8 @@ fn site_maintenance_population_limit() {
         wall(w, a, 10. + i as Real, 1.);
     }
     let extra = wall(w, a, 0., 1.);
+    // Lower the private test bound over an already allocated table.
+    w.resource_mut::<Sites>().limit = Some(maintenance::SLOTS);
     app.update();
     let w = app.world_mut();
     assert_eq!(totals(w), (0, 0, 0, 0));
@@ -867,6 +892,7 @@ fn site_maintenance_population_limit() {
     // occupancy instead of claiming that a smaller count frees capacity.
     assert!(!maintenance::supported(
         &w.resource::<Sites>().spaces[0].trees,
+        maintenance::SLOTS,
         None
     ));
 }
@@ -987,6 +1013,8 @@ fn site_sweep_missing_wall_link() {
 
 #[derive(Resource, Default, Debug, PartialEq)]
 struct CheckCounts {
+    selections: usize,
+    casters: usize,
     complete: usize,
     participants: usize,
     // Admission binding checks, native proxy slots and native leaves.
@@ -998,6 +1026,8 @@ fn sample_checks(
     read: impl Fn(&core::sync::atomic::AtomicUsize) -> usize,
 ) -> CheckCounts {
     CheckCounts {
+        selections: read(&c.selections),
+        casters: read(&c.casters),
         complete: read(&c.complete),
         participants: read(&c.participants),
         local: c
@@ -1054,10 +1084,15 @@ fn site_sweep_request_access() {
     let target = wall(app.world_mut(), a, 2., 2.);
     let eye = caster(app.world_mut(), a);
     let mut distances = None;
-    for peer in [false, true] {
-        if peer {
+    for peer in [0, 1, 4097] {
+        if peer == 1 {
             let other = wall(app.world_mut(), b, 1., 2.);
             assert_eq!(key(app.world(), target), key(app.world(), other));
+        }
+        if peer == 4097 {
+            for i in 0..4096 {
+                wall(app.world_mut(), b, 10. + ((i * 1543) % 4096) as Real, 1.);
+            }
         }
         app.update();
         let w = app.world_mut();
@@ -1088,39 +1123,67 @@ fn site_sweep_request_access() {
         let result = w
             .run_system_once(move |mut m: MoveAndSlide| m.at_site(stale, |_| panic!("stale grant")))
             .unwrap();
-        assert!(result.is_none());
+        assert!(result.is_err());
         let denied = take_checks(w.resource());
         let step = w.resource::<CheckCounts>();
         eprintln!(
             "peer {peer}, step {step:?}, scheduled {scheduled:?} {scheduled_visits:?}, direct {scoped:?} {scoped_visits:?}, stale {denied:?}"
         );
-        // Only the scheduled CCD check contributes a complete validation.
-        let participants = 1 + usize::from(peer);
+        // Preflight pays the step-wide validation. Selection does none.
         assert_eq!(step.complete, 1);
-        assert_eq!(step.participants, participants);
+        assert_eq!(step.participants, 1 + peer);
         assert_eq!(step.local[0][2], 1);
-        assert_eq!(step.local[1][2], usize::from(peer));
+        assert_eq!(step.local[1][2], peer);
         assert_eq!(scheduled_visits, [8, 0]);
         assert_eq!(scoped_visits, [4, 0]);
         assert_eq!(visits(w), [0, 0]);
-        // Only ECS participant coverage scales with the peer population.
         assert_eq!(
             scheduled,
             CheckCounts {
-                complete: 0,
-                participants: 2 * participants,
-                local: [[2; 3], [0; 3]]
+                selections: 2,
+                casters: 1,
+                ..default()
             }
         );
+        for check in [scoped, denied] {
+            assert_eq!(
+                check,
+                CheckCounts {
+                    selections: 1,
+                    ..default()
+                }
+            );
+        }
+        w.run_system_once(move |mut q: SpatialQuery| {
+            for _ in 0..16 {
+                q.at_site(a, |q| {
+                    let mut callbacks = 0;
+                    q.aabb_intersections_with_aabb_callback(
+                        ColliderAabb::new(RVector::ZERO, Vector::splat(4.)),
+                        |e| {
+                            assert_eq!(e, target);
+                            callbacks += 1;
+                            true
+                        },
+                    );
+                    assert_eq!(callbacks, 1);
+                    assert!(
+                        q.cast_ray(RVector::ZERO, Dir::Y, 4., true, &default())
+                            .is_none()
+                    );
+                })
+                .unwrap();
+            }
+        })
+        .unwrap();
+        assert_eq!(visits(w), [128, 0]);
         assert_eq!(
-            scoped,
+            take_checks(w.resource()),
             CheckCounts {
-                complete: 0,
-                participants,
-                local: [[1; 3], [0; 3]]
+                selections: 16,
+                ..default()
             }
         );
-        assert_eq!(denied, CheckCounts::default());
     }
 }
 
@@ -1154,5 +1217,296 @@ fn site_maintenance_worker_poll() {
         for e in targets {
             bounds(w, 0, e);
         }
+    }
+}
+
+#[test]
+fn site_api_capacity_and_retry() {
+    let (mut app, [a, _]) = held();
+    let w = app.world_mut();
+    let row: Vec<_> = (0..maintenance::SLOTS)
+        .map(|i| wall(w, a, i as Real, 1.))
+        .collect();
+    app.update();
+    let w = app.world_mut();
+    wait_ready(w);
+    assert!(available(w, a));
+    let sizes = |w: &World| {
+        let sites = w.resource::<Sites>();
+        let s = &sites.spaces[0];
+        let t = &s.trees.static_tree;
+        let k = Kind::Static as usize;
+        (
+            t.proxies.capacity(),
+            maintenance::bytes(t),
+            s.inputs[k].dirty.retained_bytes(),
+            s.inputs[k].revision,
+            s.moves.proxies.capacity(),
+            s.scratch
+                .bit_vec_for_type(Kind::Static)
+                .global
+                .block_capacity(),
+            sites.live.capacity(),
+        )
+    };
+    let full = sizes(w);
+    let time = w.resource::<Time<Physics>>().elapsed();
+    let overflow = wall(w, a, 20., 1.);
+    for _ in 0..3 {
+        let w = app.world_mut();
+        w.entity_mut(overflow).insert(slab(1.));
+        assert_eq!(key(w, overflow), Key::PLACEHOLDER);
+        assert_eq!(Site::error(w), Some(SiteError::Capacity(overflow)));
+        app.update();
+        let w = app.world_mut();
+        assert!(!available(w, a));
+        assert_eq!(w.resource::<Time<Physics>>().elapsed(), time);
+        assert_eq!(sizes(w), full);
+    }
+    let w = app.world_mut();
+    let old = key(w, row[3]);
+    w.despawn(row[3]);
+    w.flush();
+    w.entity_mut(overflow).insert(slab(1.));
+    w.flush();
+    assert_eq!(key(w, overflow), old);
+    release(&mut app);
+    let w = app.world_mut();
+    assert!(available(w, a));
+    assert_eq!(totals(w), (1, 0, 1, 0));
+    let s = &w.resource::<Sites>().spaces[0];
+    assert!(s.inputs[Kind::Static as usize].dirty.contains(&old.id()));
+    assert_eq!(sizes(w).0, full.0);
+    bounds(w, 0, overflow);
+}
+
+#[test]
+fn site_api_exhaustion_and_stale_cleanup() {
+    let (mut app, [a, b]) = combined(true);
+    let w = app.world_mut();
+    let old = wall(w, a, 2., 1.);
+    let stale = w.resource::<Sites>().live[&old];
+    let peer = wall(w, b, 3., 1.);
+    w.despawn(old);
+    w.flush();
+    a.close(w).unwrap();
+    let id = Site::open(w, a.root).unwrap();
+    let new = wall(w, id, 1., 1.);
+    assert_eq!(key(w, new), stale.key);
+    app.update();
+    let w = app.world_mut();
+    let before = snapshot(w);
+    assert!(w.resource_mut::<Sites>().writer(old, Some(stale)).is_none());
+    assert_eq!(snapshot(w), before);
+    assert!(available(w, id) && available(w, b));
+    for e in [peer, new] {
+        w.despawn(e);
+    }
+    w.flush();
+    id.close(w).unwrap();
+    b.close(w).unwrap();
+    w.resource_mut::<Sites>().generation = u64::MAX;
+    assert_eq!(Site::open(w, a.root), Err(SiteError::Exhausted));
+    assert!(w.resource::<Sites>().spaces.iter().all(|s| s.id.is_none()));
+}
+
+#[test]
+fn site_api_local_callback_limit() {
+    let (mut app, [a, b]) = combined(true);
+    for i in 0..4096 {
+        wall(app.world_mut(), a, ((i * 1543) % 4096) as Real, 1.);
+    }
+    wall(app.world_mut(), b, 1., 1.);
+    for count in [4096, 4097, 4098] {
+        if count > 4096 {
+            wall(app.world_mut(), a, count as Real, 1.);
+        }
+        app.update();
+        let w = app.world_mut();
+        let result = w
+            .run_system_once(move |mut m: MoveAndSlide| {
+                [a, b].map(|s| m.at_site(s, |m| budget(m, RVector::ZERO)).unwrap())
+            })
+            .unwrap();
+        assert_eq!(
+            result,
+            [if count == 4096 { Ok(4096) } else { Err(4097) }, Ok(1)]
+        );
+        assert_eq!(visits(w), [4, 4]);
+    }
+}
+
+#[test]
+fn site_api_compound_admission() {
+    let mut counts = vec![];
+    for n in [8, 16, 32] {
+        let (mut app, [a, _]) = combined(true);
+        let w = app.world_mut();
+        let visits = |w: &mut World| core::mem::take(&mut w.resource_mut::<Sites>().sibling_visits);
+        let body = spawn(w, (a, RigidBody::Static));
+        let children: Vec<_> = (0..n)
+            .map(|_| spawn(w, (OwnedBy(body), ChildOf(body), ball())))
+            .collect();
+        let enrollment = visits(w);
+        w.entity_mut(body).insert(RigidBody::Static);
+        w.flush();
+        let refresh = visits(w);
+        w.entity_mut(body).insert(RigidBody::Kinematic);
+        w.flush();
+        let migration = visits(w);
+        assert!(
+            children
+                .iter()
+                .all(|&e| key(w, e).tree_type() == Kind::Kinematic)
+        );
+        counts.push((n, enrollment, refresh, migration));
+    }
+    eprintln!("compound sibling visits {counts:?}");
+    assert!(
+        counts
+            .iter()
+            .all(|&(n, initial, refresh, migration)| initial <= n
+                && refresh <= n
+                && migration <= n)
+    );
+}
+
+#[test]
+fn site_api_compound_refused_migration() {
+    for invalid in [true, false] {
+        let (mut app, [a, _]) = held();
+        let w = app.world_mut();
+        let body = spawn(w, (a, RigidBody::Static));
+        let n = maintenance::SLOTS;
+        let children: Vec<_> = (0..n)
+            .map(|_| spawn(w, (OwnedBy(body), ChildOf(body), ball())))
+            .collect();
+        let blocker = if invalid {
+            w.entity_mut(children[n - 1]).remove::<OwnedBy>();
+            None
+        } else {
+            Some(spawn(w, (a, RigidBody::Kinematic, ball())))
+        };
+        w.flush();
+        let before = snapshot(w);
+        w.resource_mut::<Sites>().sibling_visits = 0;
+        w.entity_mut(body).insert(RigidBody::Kinematic);
+        w.flush();
+        assert_eq!(snapshot(w), before);
+        let count = w.resource::<Sites>().sibling_visits;
+        eprintln!("invalid sibling={invalid}, refused migration visits {count}");
+        assert_eq!(count, n);
+        if let Some(other) = blocker {
+            assert_eq!(Site::error(w), Some(SiteError::Capacity(body)));
+            w.despawn(other);
+        } else {
+            assert_eq!(Site::error(w), Some(SiteError::Binding(body)));
+            w.entity_mut(children[n - 1]).insert(OwnedBy(body));
+        }
+        w.flush();
+        w.entity_mut(body).insert(RigidBody::Kinematic);
+        w.flush();
+        assert!(
+            children
+                .iter()
+                .all(|&e| key(w, e).tree_type() == Kind::Kinematic)
+        );
+    }
+}
+
+#[test]
+fn site_api_distinct_overflow() {
+    let (mut app, [mut a, b]) = held();
+    let sizes = |w: &World| {
+        let s = w.resource::<Sites>();
+        let space = &s.spaces[0];
+        let t = &space.trees.static_tree;
+        let input = &space.inputs[Kind::Static as usize];
+        (
+            (s.live.len(), s.live.capacity()),
+            (s.owners.len(), s.owners.capacity()),
+            (
+                t.proxies.len(),
+                t.proxies.capacity(),
+                maintenance::bytes(t),
+                space.moves.proxies.capacity(),
+                input.revision,
+                input.dirty.retained_bytes(),
+                space
+                    .scratch
+                    .bit_vec_for_type(Kind::Static)
+                    .global
+                    .block_capacity(),
+            ),
+        )
+    };
+    let mut warmed = None;
+    let peer = wall(app.world_mut(), b, 0., 1.);
+    for _ in 0..3 {
+        let w = app.world_mut();
+        let mut row: Vec<_> = (0..maintenance::SLOTS)
+            .map(|i| wall(w, a, i as Real, 1.))
+            .collect();
+        let before = sizes(w);
+        let snapshot_before = snapshot(w);
+        let mut extras = vec![];
+        for i in 0..64 {
+            let e = wall(w, a, i as Real, 1.);
+            w.entity_mut(e).insert(slab(1.));
+            w.flush();
+            assert_eq!(key(w, e), Key::PLACEHOLDER);
+            assert_eq!(Site::error(w), Some(SiteError::Capacity(e)));
+            extras.push(e);
+            extras.push(spawn(w, (a, RigidBody::Static)));
+            extras.push(spawn(w, (a, RigidBody::Static, ColliderDisabled, ball())));
+        }
+        assert!(
+            extras
+                .iter()
+                .all(|&e| w.get::<BodySite>(e).unwrap().0 == Some(a))
+        );
+        eprintln!(
+            "distinct overflow {before:?} -> {:?}, body bytes {}",
+            sizes(w),
+            size_of::<BodySite>()
+        );
+        assert_eq!(sizes(w), before);
+        assert_eq!(snapshot(w), snapshot_before);
+        // HashMap::capacity subtracts tombstones. Compare the high water
+        // across retirements and require exact stability during refusal.
+        let high = warmed.get_or_insert(before);
+        assert!(before.0.1 <= high.0.1 && before.1.1 <= high.1.1);
+        assert_eq!(before.2, high.2);
+        let time = w.resource::<Time<Physics>>().elapsed();
+        app.update();
+        let w = app.world_mut();
+        assert_eq!(w.resource::<Time<Physics>>().elapsed(), time);
+        assert!(!available(w, a));
+        let retry = extras.swap_remove(0);
+        for e in extras {
+            w.despawn(e);
+        }
+        let old = row.pop().unwrap();
+        let hole = key(w, old);
+        w.despawn(old);
+        w.flush();
+        w.entity_mut(retry).insert(slab(1.));
+        w.flush();
+        assert_eq!(key(w, retry), hole);
+        row.push(retry);
+        app.update();
+        let w = app.world_mut();
+        assert!(available(w, a) && available(w, b));
+        assert!(w.resource::<Sites>().live.contains_key(&peer));
+        for e in row {
+            w.despawn(e);
+        }
+        w.flush();
+        assert_eq!(sizes(w).0.0, 1);
+        assert_eq!(sizes(w).1.0, 1);
+        a.close(w).unwrap();
+        let fresh = Site::open(w, a.root).unwrap();
+        assert_ne!(fresh, a);
+        a = fresh;
     }
 }

@@ -23,7 +23,7 @@ impl Plugin for ColliderTreeOptimizationPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<ColliderTreeOptimization>();
 
-        #[cfg(all(test, feature = "default-collider"))]
+        #[cfg(any(feature = "parry-f32", feature = "parry-f64"))]
         if super::update::site_admission::maintenance::register(app) {
             return;
         }

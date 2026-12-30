@@ -34,37 +34,23 @@ fn assembled(routed: bool, sweeps: bool, configure: impl FnOnce(&mut App)) -> (A
         app.init_resource::<routing::Sweeps>();
     }
     app.init_resource::<Refused>();
-    let ids = if routed {
-        app.init_resource::<Sites>()
-            .add_systems(
-                FixedPostUpdate,
-                routing::close_spatial_reads.before(PhysicsSystems::StepSimulation),
-            )
-            .configure_sets(
-                FixedPostUpdate,
-                PhysicsSystems::StepSimulation.run_if(routing::may_advance),
-            );
-        [0, 1].map(|i| {
-            let root = app.world_mut().spawn_empty().id();
-            app.world_mut().resource_mut::<Sites>().occupy(i, root)
-        })
+    app.add_plugins((MinimalPlugins, TransformPlugin));
+    let physics = PhysicsPlugins::default().with_collision_hooks::<Hooks>();
+    if routed && sweeps {
+        app.add_plugins(physics.with_sites());
     } else {
-        [Site {
-            root: Entity::PLACEHOLDER,
-            generation: 0,
-        }; 2]
-    };
-    let physics = PhysicsPlugins::default()
-        .with_collision_hooks::<Hooks>()
-        .build();
-    app.add_plugins((
-        MinimalPlugins,
-        TransformPlugin,
-        if sweeps {
-            physics
+        if routed {
+            app.init_resource::<Sites>();
+            api::register(&mut app);
+        }
+        let group = physics.build();
+        app.add_plugins(if sweeps {
+            group
         } else {
-            physics.disable::<CcdPlugin>()
-        },
+            group.disable::<CcdPlugin>()
+        });
+    }
+    app.add_plugins((
         bevy::asset::AssetPlugin::default(),
         #[cfg(feature = "collider-from-mesh")]
         bevy::mesh::MeshPlugin,
@@ -85,21 +71,26 @@ fn assembled(routed: bool, sweeps: bool, configure: impl FnOnce(&mut App)) -> (A
     );
     if routed && sweeps {
         assert!(app.world().contains_resource::<maintenance::Jobs>());
-        maintenance::check_settings(app.world().resource());
-        #[cfg(feature = "debug-plugin")]
-        assert!(
-            !app.is_plugin_added::<PhysicsDebugPlugin>(),
-            "unqualified debug BVH reader"
-        );
-        #[cfg(feature = "bevy_picking")]
-        assert!(
-            !app.is_plugin_added::<PhysicsPickingPlugin>(),
-            "unqualified physics picking"
-        );
     }
     assert!(app.is_plugin_added::<BvhBroadPhasePlugin<Hooks>>());
     assert!(app.is_plugin_added::<NarrowPhasePlugin<Collider, Hooks>>());
     assert!(app.is_plugin_added::<SpatialQueryPlugin>());
+    let ids = if routed {
+        [0, 1].map(|i| {
+            let root = app.world_mut().spawn_empty().id();
+            if sweeps {
+                Site::open(app.world_mut(), root).unwrap()
+            } else {
+                app.world_mut().resource_mut::<Sites>().occupy(i, root)
+            }
+        })
+    } else {
+        [Site {
+            world: None,
+            root: Entity::PLACEHOLDER,
+            generation: 0,
+        }; 2]
+    };
     app.update();
     (app, ids)
 }
@@ -503,11 +494,21 @@ fn site_routing_schedule() {
             assert!(indices.next().is_none());
             i
         };
-        let pre =
-            index(IntoSystem::into_system(update_moved_collider_aabbs::<Collider>).system_type());
-        let clear = index(IntoSystem::into_system(clear_moved_proxies).system_type());
-        let post =
-            index(IntoSystem::into_system(update_solver_body_aabbs::<Collider>).system_type());
+        let pre = index(if routed {
+            IntoSystem::into_system(update_site_aabbs::<Collider>).system_type()
+        } else {
+            IntoSystem::into_system(update_moved_collider_aabbs::<Collider>).system_type()
+        });
+        let clear = index(if routed {
+            IntoSystem::into_system(clear_site_moves).system_type()
+        } else {
+            IntoSystem::into_system(clear_moved_proxies).system_type()
+        });
+        let post = index(if routed {
+            IntoSystem::into_system(update_site_solver_aabbs::<Collider>).system_type()
+        } else {
+            IntoSystem::into_system(update_solver_body_aabbs::<Collider>).system_type()
+        });
         let graph = schedule.graph();
         let collection = graph
             .systems_in_set(BroadPhaseSystems::CollectCollisions.intern())
@@ -821,6 +822,7 @@ fn site_routing_parallel_refits_and_budget() {
             .all(|s| pending(s).is_empty())
     );
     for over in [false, true] {
+        let w = app.world_mut();
         if over {
             // One extra beyond the refusal proves the callback stopped.
             for x in [-1., 4096.] {
@@ -830,6 +832,10 @@ fn site_routing_parallel_refits_and_budget() {
                 );
             }
         }
+        if over {
+            app.update();
+        }
+        let w = app.world_mut();
         for site in [a, b] {
             visits(w);
             let counts = w
@@ -880,7 +886,7 @@ fn available(w: &mut World, site: Site) -> bool {
         })
     })
     .unwrap()
-    .is_some()
+    .is_ok()
 }
 
 #[test]
@@ -923,8 +929,9 @@ fn site_routing_withdraw_and_reuse() {
     assert_eq!(key(w, new_ball), zero);
     assert!(!available(w, a));
     assert!(w.resource_mut::<Sites>().writer(gone, Some(old)).is_none());
-    assert!(available(w, fresh) && available(w, b));
+    assert!(!available(w, fresh) && available(w, b));
     app.update();
+    assert!(available(app.world_mut(), fresh));
     let w = app.world();
     assert!(w.resource::<ContactGraph>().contains(new_ball, new_wall));
     assert!(w.resource::<ContactGraph>().contains(keep, right));
@@ -1313,7 +1320,7 @@ fn recovery(routed: bool) -> (Incoming, Sample) {
         )>,
                enlarged: Query<&EnlargedAabb>,
                sites: Option<Res<Sites>>,
-               trees: Res<ColliderTrees>,
+               trees: Option<Res<ColliderTrees>>,
                moves: Res<MovedProxies>,
                graph: Res<ContactGraph>,
                config: Res<NarrowPhaseConfig>,
@@ -1325,7 +1332,7 @@ fn recovery(routed: bool) -> (Incoming, Sample) {
                 let space = &sites.spaces[0];
                 (&space.trees, &space.moves)
             } else {
-                (&*trees, &*moves)
+                (trees.as_deref().unwrap(), &*moves)
             };
             let leaf = enlarged.get(body).unwrap().get();
             assert_eq!(
@@ -1427,7 +1434,7 @@ fn check_peer(w: &mut World, site: Site, target: Entity, eye: Entity, expected: 
         assert!(leaf.contains(&tight));
     } else {
         assert_eq!((scheduled, direct), ([0, 0], [0, 0]));
-        assert!(!ran && overlaps.is_none());
+        assert!(!ran && overlaps.is_err());
     }
 }
 

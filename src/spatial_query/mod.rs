@@ -397,15 +397,20 @@ fn update_shape_caster_positions(
 
 #[cfg(any(feature = "parry-f32", feature = "parry-f64"))]
 fn raycast(
-    mut rays: Query<(Entity, &mut RayCaster, &mut RayHits)>,
+    mut rays: Query<(
+        Entity,
+        &mut RayCaster,
+        &mut RayHits,
+        Option<&crate::collider_tree::SiteCastStatus>,
+    )>,
     mut spatial_query: SpatialQuery,
     mut diagnostics: ResMut<SpatialQueryDiagnostics>,
 ) {
     let start = crate::utils::Instant::now();
 
-    for (entity, mut ray_caster, mut hits) in &mut rays {
+    for (entity, mut ray_caster, mut hits, status) in &mut rays {
         let cast = ray_caster.enabled
-            && spatial_query.with_caster(entity, |query| ray_caster.cast(entity, &mut hits, query));
+            && spatial_query.with_caster(status, |query| ray_caster.cast(entity, &mut hits, query));
         if !cast && !hits.is_empty() {
             hits.clear();
         }
@@ -416,16 +421,21 @@ fn raycast(
 
 #[cfg(any(feature = "parry-f32", feature = "parry-f64"))]
 fn shapecast(
-    mut shape_casters: Query<(Entity, &mut ShapeCaster, &mut ShapeHits)>,
+    mut shape_casters: Query<(
+        Entity,
+        &mut ShapeCaster,
+        &mut ShapeHits,
+        Option<&crate::collider_tree::SiteCastStatus>,
+    )>,
     mut spatial_query: SpatialQuery,
     mut diagnostics: ResMut<SpatialQueryDiagnostics>,
 ) {
     let start = crate::utils::Instant::now();
 
-    for (entity, mut shape_caster, mut hits) in &mut shape_casters {
+    for (entity, mut shape_caster, mut hits, status) in &mut shape_casters {
         let cast = shape_caster.enabled
             && spatial_query
-                .with_caster(entity, |query| shape_caster.cast(entity, &mut hits, query));
+                .with_caster(status, |query| shape_caster.cast(entity, &mut hits, query));
         if !cast && !hits.is_empty() {
             hits.clear();
         }

@@ -48,6 +48,22 @@ impl<C: AnyCollider> Plugin for ColliderTreeUpdatePlugin<C> {
             .init_resource::<EnlargedProxies>()
             .init_resource::<LastDynamicKinematicAabbUpdate>();
 
+        #[cfg(any(feature = "parry-f32", feature = "parry-f64"))]
+        if app.world().contains_resource::<site_admission::Sites>() {
+            Self::register_observers::<site_admission::Sites>(app);
+            app.add_systems(
+                PhysicsSchedule,
+                (
+                    update_site_aabbs::<C>.in_set(ColliderTreeSystems::UpdateAabbs),
+                    (clear_site_moves, update_site_solver_aabbs::<C>)
+                        .chain()
+                        .after(PhysicsStepSystems::Finalize)
+                        .before(PhysicsStepSystems::Last),
+                ),
+            );
+            return;
+        }
+
         // Add systems for updating collider AABBs before physics step.
         // This accounts for manually moved colliders.
         app.add_systems(
@@ -68,16 +84,11 @@ impl<C: AnyCollider> Plugin for ColliderTreeUpdatePlugin<C> {
                 .before(PhysicsStepSystems::Last),
         );
 
-        #[cfg(all(test, feature = "default-collider"))]
-        if app.world().contains_resource::<site_admission::Sites>() {
-            Self::register_observers::<site_admission::Sites>(app);
-            return;
-        }
         Self::register_observers::<Ordinary>(app);
     }
 }
 
-#[cfg(all(test, feature = "default-collider"))]
+#[cfg(any(feature = "parry-f32", feature = "parry-f64"))]
 pub(crate) mod site_admission;
 
 // Both the tree set and its local movement records must be selected before
@@ -92,6 +103,7 @@ trait Storage: 'static {
     fn validate_insertion(
         _: &mut SystemParamItem<Self::Trees>,
         _: Entity,
+        _: impl FnOnce() -> bool,
         _: impl Fn(Entity) -> Option<ColliderTreeProxyKey>,
     ) -> bool {
         true
@@ -115,6 +127,9 @@ trait Storage: 'static {
         proxy: ColliderTreeProxy,
         membership: Membership<'_>,
     ) {
+        if !Self::can_publish(trees, proxy.collider, *key, kind, membership) {
+            return;
+        }
         if let Some(writer) = Self::select(
             trees,
             moves,
@@ -124,6 +139,16 @@ trait Storage: 'static {
         ) {
             writer.publish(key, kind, Aabb::from(aabb.get()), proxy);
         }
+    }
+
+    fn can_publish(
+        _: &mut SystemParamItem<Self::Trees>,
+        _: Entity,
+        _: ColliderTreeProxyKey,
+        _: ColliderTreeType,
+        _: Membership<'_>,
+    ) -> bool {
+        true
     }
 
     // A selector that can refuse individual bindings must check the whole
@@ -158,7 +183,7 @@ enum Membership<'a> {
         old: &'a Archetype,
         next: &'a Archetype,
         components: &'a Components,
-        #[cfg(all(test, feature = "default-collider"))]
+        #[cfg(any(feature = "parry-f32", feature = "parry-f64"))]
         discarded: &'a [bevy::ecs::component::ComponentId],
     },
 }
@@ -174,7 +199,7 @@ impl<'a> Membership<'a> {
             old: trigger.old_archetype?,
             next: trigger.new_archetype?,
             components,
-            #[cfg(all(test, feature = "default-collider"))]
+            #[cfg(any(feature = "parry-f32", feature = "parry-f64"))]
             discarded: trigger.components,
         })
     }
@@ -223,7 +248,10 @@ impl<'a> Membership<'a> {
 
 enum Change<'a> {
     // Only the multi-site selector needs to verify the proposed attachment.
-    #[cfg_attr(not(all(test, feature = "default-collider")), allow(dead_code))]
+    #[cfg_attr(
+        not(any(feature = "parry-f32", feature = "parry-f64")),
+        allow(dead_code)
+    )]
     Publish(Option<Entity>, Membership<'a>),
     Withdraw,
 }
@@ -389,10 +417,18 @@ impl<C: AnyCollider> ColliderTreeUpdatePlugin<C> {
         // Case 1
         app.add_observer(
             |event: On<Insert<(C, ColliderOf)>>,
+             components: &Components,
              mut insertion: TreeInsertion<S, (With<C>, Without<ColliderDisabled>)>| {
-                if S::validate_insertion(&mut insertion.trees, event.entity, |e| {
-                    insertion.collider_query.get(e).ok().map(|data| *data.2)
-                }) {
+                if S::validate_insertion(
+                    &mut insertion.trees,
+                    event.entity,
+                    || {
+                        components
+                            .valid_component_id::<C>()
+                            .is_some_and(|id| event.trigger().components.contains(&id))
+                    },
+                    |e| insertion.collider_query.get(e).ok().map(|data| *data.2),
+                ) {
                     insertion.add(event.entity, Membership::Current);
                 }
             },
@@ -950,26 +986,11 @@ enum UpdateBatch<'a> {
         &'a mut MovedProxies,
         &'a mut EnlargedProxies,
     ),
-    #[cfg(all(test, feature = "default-collider"))]
+    #[cfg(any(feature = "parry-f32", feature = "parry-f64"))]
     Sites(site_admission::routing::Batch<'a>),
 }
 
 impl<'a> UpdateBatch<'a> {
-    fn new(
-        trees: ResMut<'a, ColliderTrees>,
-        moves: ResMut<'a, MovedProxies>,
-        scratch: ResMut<'a, EnlargedProxies>,
-        #[cfg(all(test, feature = "default-collider"))] routed: Option<
-            site_admission::routing::Batch<'a>,
-        >,
-    ) -> Self {
-        #[cfg(all(test, feature = "default-collider"))]
-        if let Some(sites) = routed {
-            return Self::Sites(sites);
-        }
-        Self::Single(trees.into_inner(), moves.into_inner(), scratch.into_inner())
-    }
-
     #[inline]
     fn each(
         &mut self,
@@ -977,7 +998,7 @@ impl<'a> UpdateBatch<'a> {
     ) {
         match self {
             Self::Single(t, m, e) => f(t, m, e),
-            #[cfg(all(test, feature = "default-collider"))]
+            #[cfg(any(feature = "parry-f32", feature = "parry-f64"))]
             Self::Sites(batch) => batch.each(f),
         }
     }
@@ -1000,7 +1021,7 @@ impl<'a> UpdateBatch<'a> {
     ) -> Option<(&ColliderTrees, &EnlargedProxies, bool)> {
         match self {
             Self::Single(t, _, e) => Some((t, e, false)),
-            #[cfg(all(test, feature = "default-collider"))]
+            #[cfg(any(feature = "parry-f32", feature = "parry-f64"))]
             Self::Sites(batch) => batch.select(_entity, _key),
         }
     }
@@ -1021,12 +1042,71 @@ impl<'a> UpdateBatch<'a> {
                 );
             }
         });
-        #[cfg(all(test, feature = "default-collider"))]
+        #[cfg(any(feature = "parry-f32", feature = "parry-f64"))]
         if let Self::Sites(batch) = self {
             batch.finish(kinds);
         }
     }
 }
+
+type SolverBodiesQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        &'static Position,
+        &'static ComputedCenterOfMass,
+        &'static LinearVelocity,
+        &'static AngularVelocity,
+        &'static RigidBodyColliders,
+        Option<&'static SpeculativeCcd>,
+    ),
+    With<SolverBodyIndex>,
+>;
+type SolverCollidersQuery<'w, 's, C> = ParamSet<
+    'w,
+    's,
+    (
+        Query<
+            'static,
+            'static,
+            (
+                Ref<'static, C>,
+                &'static mut ColliderAabb,
+                &'static mut EnlargedAabb,
+                &'static mut ColliderAabbMargin,
+                &'static ColliderTreeProxyKey,
+                &'static Position,
+                &'static Rotation,
+                Option<&'static CollisionMargin>,
+            ),
+            Without<ColliderDisabled>,
+        >,
+        Query<'static, 'static, &'static EnlargedAabb, Without<ColliderDisabled>>,
+    ),
+>;
+type MovedCollidersQuery<'w, 's, C> = ParamSet<
+    'w,
+    's,
+    (
+        Query<
+            'static,
+            'static,
+            (
+                Entity,
+                Ref<'static, Position>,
+                Ref<'static, Rotation>,
+                &'static mut ColliderAabb,
+                &'static mut EnlargedAabb,
+                &'static mut ColliderAabbMargin,
+                Ref<'static, C>,
+                Option<&'static CollisionMargin>,
+                &'static ColliderTreeProxyKey,
+            ),
+            Without<ColliderDisabled>,
+        >,
+        Query<'static, 'static, &'static EnlargedAabb, Without<ColliderDisabled>>,
+    ),
+>;
 
 type SpeculativeMotion<'a> = (
     &'a Position,
@@ -1090,40 +1170,69 @@ fn collider_aabb<C: AnyCollider>(
 //       we should use those instead of `SolverBody`. Solver bodies should
 //       be an implementation detail of the solver.
 fn update_solver_body_aabbs<C: AnyCollider>(
-    body_query: Query<
-        (
-            &Position,
-            &ComputedCenterOfMass,
-            &LinearVelocity,
-            &AngularVelocity,
-            &RigidBodyColliders,
-            Option<&SpeculativeCcd>,
-        ),
-        With<SolverBodyIndex>,
-    >,
-    mut colliders: ParamSet<(
-        Query<
-            (
-                Ref<C>,
-                &mut ColliderAabb,
-                &mut EnlargedAabb,
-                &mut ColliderAabbMargin,
-                &ColliderTreeProxyKey,
-                &Position,
-                &Rotation,
-                Option<&CollisionMargin>,
-            ),
-            Without<ColliderDisabled>,
-        >,
-        Query<&EnlargedAabb, Without<ColliderDisabled>>,
-    )>,
+    body_query: SolverBodiesQuery,
+    colliders: SolverCollidersQuery<C>,
     narrow_phase_config: Res<NarrowPhaseConfig>,
     length_unit: Res<PhysicsLengthUnit>,
     time: Res<Time>,
     trees: ResMut<ColliderTrees>,
     moved_proxies: ResMut<MovedProxies>,
     enlarged_proxies: ResMut<EnlargedProxies>,
-    #[cfg(all(test, feature = "default-collider"))] routed: Option<site_admission::routing::Writes>,
+    collider_context: StaticSystemParam<C::Context>,
+    diagnostics: ResMut<ColliderTreeDiagnostics>,
+    last_tick: ResMut<LastDynamicKinematicAabbUpdate>,
+    system_tick: SystemChangeTick,
+) {
+    update_solver_body_aabbs_impl::<C>(
+        body_query,
+        colliders,
+        narrow_phase_config,
+        length_unit,
+        time,
+        UpdateBatch::Single(
+            trees.into_inner(),
+            moved_proxies.into_inner(),
+            enlarged_proxies.into_inner(),
+        ),
+        collider_context,
+        diagnostics,
+        last_tick,
+        system_tick,
+    );
+}
+#[cfg(any(feature = "parry-f32", feature = "parry-f64"))]
+fn update_site_solver_aabbs<C: AnyCollider>(
+    body_query: SolverBodiesQuery,
+    colliders: SolverCollidersQuery<C>,
+    narrow_phase_config: Res<NarrowPhaseConfig>,
+    length_unit: Res<PhysicsLengthUnit>,
+    time: Res<Time>,
+    sites: site_admission::routing::Writes,
+    collider_context: StaticSystemParam<C::Context>,
+    diagnostics: ResMut<ColliderTreeDiagnostics>,
+    last_tick: ResMut<LastDynamicKinematicAabbUpdate>,
+    system_tick: SystemChangeTick,
+) {
+    update_solver_body_aabbs_impl::<C>(
+        body_query,
+        colliders,
+        narrow_phase_config,
+        length_unit,
+        time,
+        UpdateBatch::Sites(sites.begin(true)),
+        collider_context,
+        diagnostics,
+        last_tick,
+        system_tick,
+    );
+}
+fn update_solver_body_aabbs_impl<C: AnyCollider>(
+    body_query: SolverBodiesQuery,
+    mut colliders: SolverCollidersQuery<C>,
+    narrow_phase_config: Res<NarrowPhaseConfig>,
+    length_unit: Res<PhysicsLengthUnit>,
+    time: Res<Time>,
+    mut batch: UpdateBatch,
     collider_context: StaticSystemParam<C::Context>,
     mut diagnostics: ResMut<ColliderTreeDiagnostics>,
     mut last_tick: ResMut<LastDynamicKinematicAabbUpdate>,
@@ -1134,13 +1243,6 @@ fn update_solver_body_aabbs<C: AnyCollider>(
     let this_run = system_tick.this_run();
 
     let kinds = &[ColliderTreeType::Dynamic, ColliderTreeType::Kinematic];
-    let mut batch = UpdateBatch::new(
-        trees,
-        moved_proxies,
-        enlarged_proxies,
-        #[cfg(all(test, feature = "default-collider"))]
-        routed.map(|sites| sites.begin(true)),
-    );
     batch.prepare(kinds);
 
     // A small, fixed contact tolerance is added to each AABB so the narrow phase
@@ -1214,30 +1316,66 @@ fn update_solver_body_aabbs<C: AnyCollider>(
 
 /// Updates the AABBs of colliders that have been manually moved after the previous physics step.
 pub fn update_moved_collider_aabbs<C: AnyCollider>(
-    mut colliders: ParamSet<(
-        Query<
-            (
-                Entity,
-                Ref<Position>,
-                Ref<Rotation>,
-                &mut ColliderAabb,
-                &mut EnlargedAabb,
-                &mut ColliderAabbMargin,
-                Ref<C>,
-                Option<&CollisionMargin>,
-                &ColliderTreeProxyKey,
-            ),
-            Without<ColliderDisabled>,
-        >,
-        Query<&EnlargedAabb, Without<ColliderDisabled>>,
-    )>,
+    colliders: MovedCollidersQuery<C>,
     narrow_phase_config: Res<NarrowPhaseConfig>,
     length_unit: Res<PhysicsLengthUnit>,
     trees: ResMut<ColliderTrees>,
     moved_proxies: ResMut<MovedProxies>,
     enlarged_proxies: ResMut<EnlargedProxies>,
-    #[cfg(all(test, feature = "default-collider"))] routed: Option<site_admission::routing::Writes>,
-    #[cfg(all(test, feature = "default-collider"))] recovery: site_admission::routing::Recovery,
+    collider_context: StaticSystemParam<C::Context>,
+    diagnostics: ResMut<ColliderTreeDiagnostics>,
+    last_tick: Res<LastPhysicsTick>,
+    system_tick: SystemChangeTick,
+) {
+    update_moved_collider_aabbs_impl::<C>(
+        colliders,
+        narrow_phase_config,
+        length_unit,
+        UpdateBatch::Single(
+            trees.into_inner(),
+            moved_proxies.into_inner(),
+            enlarged_proxies.into_inner(),
+        ),
+        #[cfg(any(feature = "parry-f32", feature = "parry-f64"))]
+        None,
+        collider_context,
+        diagnostics,
+        last_tick,
+        system_tick,
+    );
+}
+#[cfg(any(feature = "parry-f32", feature = "parry-f64"))]
+fn update_site_aabbs<C: AnyCollider>(
+    colliders: MovedCollidersQuery<C>,
+    narrow_phase_config: Res<NarrowPhaseConfig>,
+    length_unit: Res<PhysicsLengthUnit>,
+    sites: site_admission::routing::Writes,
+    recovery: site_admission::routing::Recovery,
+    collider_context: StaticSystemParam<C::Context>,
+    diagnostics: ResMut<ColliderTreeDiagnostics>,
+    last_tick: Res<LastPhysicsTick>,
+    system_tick: SystemChangeTick,
+) {
+    update_moved_collider_aabbs_impl::<C>(
+        colliders,
+        narrow_phase_config,
+        length_unit,
+        UpdateBatch::Sites(sites.begin(false)),
+        Some(recovery),
+        collider_context,
+        diagnostics,
+        last_tick,
+        system_tick,
+    );
+}
+fn update_moved_collider_aabbs_impl<C: AnyCollider>(
+    mut colliders: MovedCollidersQuery<C>,
+    narrow_phase_config: Res<NarrowPhaseConfig>,
+    length_unit: Res<PhysicsLengthUnit>,
+    mut batch: UpdateBatch,
+    #[cfg(any(feature = "parry-f32", feature = "parry-f64"))] recovery: Option<
+        site_admission::routing::Recovery,
+    >,
     collider_context: StaticSystemParam<C::Context>,
     mut diagnostics: ResMut<ColliderTreeDiagnostics>,
     last_tick: Res<LastPhysicsTick>,
@@ -1248,13 +1386,6 @@ pub fn update_moved_collider_aabbs<C: AnyCollider>(
     let this_run = system_tick.this_run();
 
     let kinds = &ColliderTreeType::ALL;
-    let mut batch = UpdateBatch::new(
-        trees,
-        moved_proxies,
-        enlarged_proxies,
-        #[cfg(all(test, feature = "default-collider"))]
-        routed.map(|sites| sites.begin(false)),
-    );
     batch.prepare(kinds);
 
     // A small, fixed contact tolerance is added to each AABB so the narrow phase
@@ -1296,9 +1427,13 @@ pub fn update_moved_collider_aabbs<C: AnyCollider>(
             // Update tight-fitting AABB.
             let context = ColliderContext::new(entity, &*collider_context);
             let growth = contact_tolerance + collision_margin;
-            #[cfg(all(test, feature = "default-collider"))]
-            let motion = if retry { recovery.motion(entity) } else { None };
-            #[cfg(not(all(test, feature = "default-collider")))]
+            #[cfg(any(feature = "parry-f32", feature = "parry-f64"))]
+            let motion = if retry {
+                recovery.as_ref().and_then(|r| r.motion(entity))
+            } else {
+                None
+            };
+            #[cfg(not(any(feature = "parry-f32", feature = "parry-f64")))]
             let motion = None;
             *aabb = collider_aabb(&*collider, &pos, &rot, growth, context, motion);
 
@@ -1426,17 +1561,13 @@ fn update_tree(
     }
 }
 
-fn clear_moved_proxies(
-    mut moved_proxies: ResMut<MovedProxies>,
-    mut trees: ResMut<ColliderTrees>,
-    #[cfg(all(test, feature = "default-collider"))] routed: Option<site_admission::routing::Writes>,
-) {
-    #[cfg(all(test, feature = "default-collider"))]
-    if let Some(sites) = routed {
-        sites.begin(true).each(|t, m, _| clear_moves(m, t));
-        return;
-    }
+fn clear_moved_proxies(mut moved_proxies: ResMut<MovedProxies>, mut trees: ResMut<ColliderTrees>) {
     clear_moves(&mut moved_proxies, &mut trees);
+}
+
+#[cfg(any(feature = "parry-f32", feature = "parry-f64"))]
+fn clear_site_moves(sites: site_admission::routing::Writes) {
+    sites.begin(true).each(|t, m, _| clear_moves(m, t));
 }
 
 fn clear_moves(moved_proxies: &mut MovedProxies, trees: &mut ColliderTrees) {
